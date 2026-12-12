@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Companion}",
+            "name": "Debug AzerothCompanion",
+            "target": "AzerothCompanion",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug AzerothCompanion"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Companion}",
+            "name": "Release AzerothCompanion",
+            "target": "AzerothCompanion",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release AzerothCompanion"
+        }
+    ]
+}

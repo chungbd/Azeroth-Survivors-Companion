@@ -1,0 +1,7 @@
+.DS_Store
+
+# Local Azeroth Survivors installation and player data
+/AzerothSurvivors
+/Data/
+/benilla-config/
+/README.txt
