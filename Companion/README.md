@@ -37,14 +37,38 @@ swift test --package-path Companion
 
 The tests use generated images and sample recognition text. They need no running game, screenshots, or Screen Recording permission.
 
-## Verify with screenshots
+## Verify recognition with game screenshots
 
 Use **Open Log** to reveal `~/Library/Logs/AzerothCompanion/bot.log` in Finder. The log includes timestamped reward decisions, sent inputs, gameplay recognition failures, and Circle movement. The app keeps the current log and one previous log, rotating at 1 MiB.
 
-**Open Screenshot** in the toolbar runs recognition without sending any game input. Choose your cached favorites first to preview reward decisions. The diagnostic command checks recognition and decision examples from the four reference screenshots and tests minimap translation using generated frames.
+**Open Screenshot** in the toolbar runs recognition without sending any game input. Choose your cached favorites first to preview reward decisions.
+
+The `--check` diagnostic uses the original Azeroth Survivors reference captures. Pass the Mage Character screen first, followed by the level-up offer, treasure offer, and Armory Codex. Run from the repository root and substitute the paths to those game captures.
 
 ```sh
-"./Azeroth Companion.app/Contents/MacOS/AzerothCompanion" --check \
+"./Companion/Azeroth Companion.app/Contents/MacOS/AzerothCompanion" --check \
   ~/Desktop/screen_1.png ~/Desktop/screen_2.png \
   ~/Desktop/screen_3.png ~/Desktop/screen_4.png
 ```
+
+## App screenshots
+
+### Spell Loadout
+
+![Hunter spell catalog with six favorites selected and class scan controls](screens/1_spell_loadout.png)
+
+### Movement
+
+![Circle mode with a minimap preview, turn settings, gameplay timeout, and low-health threshold](screens/2_movement.png)
+
+### Level-Up
+
+![Three spell offers with their rarities and ranks, with Auto Shot selected as the pick](screens/3_level_up.png)
+
+### Treasure
+
+![Treasure settings for Legendary amulet replacement and numbered rerolls](screens/4_treasure.png)
+
+### Item Codex
+
+![Hunter item catalog with five gear slots, a ranked treasure priority list, and selected item details](screens/5_item_index.png)
