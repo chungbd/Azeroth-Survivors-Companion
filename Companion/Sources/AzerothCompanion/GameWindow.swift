@@ -1,25 +1,101 @@
 import AppKit
 import ApplicationServices
 import ScreenCaptureKit
+import VideoToolbox
+
+// Keep one window-only stream open during a run. Never carry a buffered frame
+// across a reward input or a reconnection.
+private final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let lock = NSLock()
+    private var latest: CMSampleBuffer?
+    private var failure: Error?
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.withLock { failure = error; latest = nil }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid,
+              let metadata = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let status = metadata.first?[.status] as? Int,
+              status == SCFrameStatus.complete.rawValue, sample.imageBuffer != nil else { return }
+        lock.withLock { latest = sample }
+    }
+
+    func nextImage() async throws -> CGImage? {
+        let requested = CMClockGetTime(CMClockGetHostTimeClock())
+        let deadline = ContinuousClock.now + .milliseconds(600)
+        repeat {
+            try Task.checkCancellation()
+            let sample: CMSampleBuffer? = try lock.withLock {
+                if let failure { throw failure }
+                guard let latest, latest.presentationTimeStamp >= requested else { return nil }
+                self.latest = nil
+                return latest
+            }
+            if let buffer = sample?.imageBuffer {
+                var image: CGImage?
+                if VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr {
+                    return image
+                }
+                return nil
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+}
+
+enum TreasureAction: Equatable {
+    case card(Int), pointer(CGPoint), reroll, confirm, cancel, unavailable
+
+    static func key(_ code: Int64) -> TreasureAction? {
+        switch code {
+        case 18, 83: .card(1)
+        case 19, 84: .card(2)
+        case 20, 85: .card(3)
+        case 15: .reroll
+        case 36, 76: .confirm
+        case 53: .cancel
+        default: nil
+        }
+    }
+
+    static func click(at point: CGPoint) -> TreasureAction? {
+        if let slot = Recognition.treasureSlot(at: point) { return .card(slot) }
+        if CGRect(x: 2020, y: 1735, width: 535, height: 149).contains(point) { return .reroll }
+        return nil
+    }
+}
 
 @MainActor
-final class GameWindow {
+final class GameWindow: RunMovementInput {
     private let window: SCWindow
     private let filter: SCContentFilter
     private let config: SCStreamConfiguration
+    private var capture: (stream: SCStream, frames: WindowFrames)?
     private var heldMovement: Set<CGKeyCode> = []
+    private var turnPlan: (direction: CircleDirection, interval: Duration, turnFor: Duration?)?
     private var movementTask: Task<Void, Never>?
     private var lastMovementFocus = false
+    private var treasureTap: CFMachPort?
+    private var onTreasureCard: ((TreasureAction) -> Void)?
+    private var topFraction: CGFloat?
 
     private let application: NSRunningApplication
     private var focused: Bool { NSWorkspace.shared.frontmostApplication == application }
     private(set) var steering: Circle.Steering?
 
-    static func connect() async throws -> GameWindow {
+    var pid: pid_t { application.processIdentifier }
+    var isRunning: Bool { !application.isTerminated }
+
+    static func connect(pid preferredPID: pid_t? = nil) async throws -> GameWindow {
         let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let window = available.windows.filter({ window in
             let app = nameKey(window.owningApplication?.applicationName ?? "")
             let title = nameKey(window.title ?? "")
+            if let preferredPID, window.owningApplication?.processID != preferredPID { return false }
             return window.windowLayer == 0 && window.frame.width >= 800 && window.frame.height >= 480 &&
                 (app == "azerothsurvivors" || title == "azerothsurvivors")
         }).max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
@@ -43,11 +119,90 @@ final class GameWindow {
         config.ignoreShadowsSingleWindow = true
     }
 
+    func stopCapture() {
+        capture?.stream.stopCapture(completionHandler: nil)
+        capture = nil
+    }
+
+    func runFrame() async throws -> GameFrame {
+        if capture == nil {
+            let frames = WindowFrames()
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 8)
+            let stream = SCStream(filter: filter, configuration: config, delegate: frames)
+            try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: .init(label: "companion.frames"))
+            capture = (stream, frames)
+            try await stream.startCapture()
+        }
+        if let image = try await capture?.frames.nextImage() {
+            return makeFrame(image)
+        }
+        // Static dialogs can generate only idle notifications. Take a fresh
+        // snapshot rather than reusing the last frame from before the dialog.
+        return try await shot()
+    }
+
     func shot() async throws -> GameFrame {
         try Task.checkCancellation()
         let frame = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         try Task.checkCancellation()
-        return GameFrame(frame)
+        return makeFrame(frame)
+    }
+
+    private func makeFrame(_ frame: CGImage) -> GameFrame {
+        let result = GameFrame(frame)
+        topFraction = CGFloat(result.top) / CGFloat(frame.height)
+        return result
+    }
+
+    // Observe only Treasure actions for this game while an offer is open.
+    func watchTreasure(_ selected: @escaping (TreasureAction) -> Void) -> Bool {
+        stopWatchingTreasure()
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) |
+                   (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+        guard let tap = CGEvent.tapCreateForPid(pid: pid, place: .tailAppendEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: { _, type, event, context in
+                if let context {
+                    MainActor.assumeIsolated {
+                        let window = Unmanaged<GameWindow>.fromOpaque(context).takeUnretainedValue()
+                        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                            window.onTreasureCard?(.unavailable)
+                        } else if type == .keyDown || type == .leftMouseDown {
+                            window.observeTreasure(type, event)
+                        }
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        onTreasureCard = selected
+        treasureTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        return true
+    }
+
+    func stopWatchingTreasure() {
+        if let treasureTap { CFMachPortInvalidate(treasureTap) }
+        treasureTap = nil
+        onTreasureCard = nil
+    }
+
+    private func observeTreasure(_ type: CGEventType, _ event: CGEvent) {
+        guard focused, event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(ProcessInfo.processInfo.processIdentifier),
+              event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]).isEmpty else { return }
+        if type == .keyDown {
+            guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+            if let action = TreasureAction.key(event.getIntegerValueField(.keyboardEventKeycode)) {
+                onTreasureCard?(action)
+            }
+        } else if let topFraction,
+                  let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], window.windowID) as? [[String: Any]],
+                  let bounds = info.first?[kCGWindowBounds as String] as? [String: Any],
+                  let live = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  live.contains(event.location) {
+            let x = (event.location.x - live.minX) / live.width * GameFrame.scale.width
+            let y = ((event.location.y - live.minY) / live.height - topFraction) /
+                (1 - topFraction) * GameFrame.scale.height + GameFrame.chrome
+            onTreasureCard?(.pointer(CGPoint(x: x, y: y)))
+        }
     }
 
     func waitForFocus() async throws {
@@ -75,32 +230,47 @@ final class GameWindow {
     }
 
     func steer(_ direction: CircleDirection, turnInterval: Duration, mode: Circle.Steering) throws {
+        try steer(direction, turnInterval: turnInterval, mode: mode, onJump: nil)
+    }
+
+    func steer(_ direction: CircleDirection, turnInterval: Duration, mode: Circle.Steering,
+               turnFor: Duration? = nil, onJump: (() -> Void)?) throws {
         try checkInput()
         // A game window can clear held keys when keyboard focus changes.
         let hasFocus = focused
         if lastMovementFocus != hasFocus {
-            for key in heldMovement { send(key, down: true) }
+            for key in heldMovement where key != CircleKey.jump.rawValue { send(key, down: true) }
         }
         lastMovementFocus = hasFocus
-        guard steering != .quarterTurn, steering != mode else { return }
+        guard steering != .quarterTurn else { return }
+        let changed = turnPlan?.direction != direction || turnPlan?.interval != turnInterval || turnPlan?.turnFor != turnFor
+        guard steering != mode || (mode == .circle && changed) else { return }
         movementTask?.cancel()
         movementTask = nil
+        for key in [CircleKey.turnLeft, .turnRight] where heldMovement.contains(key.rawValue) {
+            releaseMovement(key)
+        }
+        turnPlan = (direction, turnInterval, turnFor)
         if !heldMovement.contains(CircleKey.forward.rawValue) { pressMovement(.forward) }
         steering = mode
-        if mode == .forward {
-            if heldMovement.contains(direction.turnKey.rawValue) { releaseMovement(direction.turnKey) }
-            return
-        }
-        if mode == .quarterTurn && !heldMovement.contains(direction.turnKey.rawValue) {
+        if mode == .forward { return }
+        if mode == .quarterTurn || turnFor != nil {
             pressMovement(direction.turnKey)
         }
         movementTask = Task {
             do {
                 let clock = ContinuousClock()
-                if mode == .quarterTurn {
-                    try await clock.sleep(for: Circle.quarterTurnDuration)
+                if mode == .quarterTurn || turnFor != nil {
+                    try await clock.sleep(for: turnFor ?? Circle.quarterTurnDuration)
                     try checkInput()
                     releaseMovement(direction.turnKey)
+                    if let onJump {
+                        pressMovement(.jump)
+                        onJump()
+                        try await clock.sleep(for: .milliseconds(70))
+                        try checkInput()
+                        releaseMovement(.jump)
+                    }
                     steering = .forward
                     movementTask = nil
                     return
@@ -121,6 +291,19 @@ final class GameWindow {
                 if !Task.isCancelled { releaseMovement() }
             }
         }
+    }
+
+    func beginDodge(_ direction: CircleDirection) throws {
+        try checkInput()
+        releaseMovement()
+        lastMovementFocus = focused
+        pressMovement(.forward)
+        pressMovement(direction.turnKey)
+    }
+
+    func straightenDodge(_ direction: CircleDirection) throws {
+        try checkInput()
+        releaseMovement(direction.turnKey)
     }
 
     func releaseMovement() {

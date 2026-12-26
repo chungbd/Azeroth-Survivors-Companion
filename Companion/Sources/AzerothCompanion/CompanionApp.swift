@@ -26,10 +26,24 @@ enum CompanionMain {
             print("Input events: \(CGPreflightPostEventAccess())")
             exit(EXIT_SUCCESS)
         }
-        if arguments.first == "--inspect-game" {
+        if arguments.first == "--inspect-game" || arguments.first == "--observe-game" {
             Task { @MainActor in
                 do {
                     let window = try await GameWindow.connect()
+                    if arguments.first == "--observe-game" {
+                        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Companion-observe-" + UUID().uuidString)
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                               attributes: [.posixPermissions: 0o700])
+                        print(folder.path)
+                        for index in 0..<8 {
+                            let sample = try await window.runFrame()
+                            guard let data = png(sample.image) else { throw CompanionError.message("Cannot encode game frame.") }
+                            try data.write(to: folder.appendingPathComponent("frame-\(index).png"))
+                            try await Task.sleep(for: .milliseconds(300))
+                        }
+                        window.stopCapture()
+                        exit(EXIT_SUCCESS)
+                    }
                     let frame = try await window.shot()
                     if let hero = try Recognition.character(frame) {
                         print("Live Character screen · \(hero.rawValue)")
@@ -41,7 +55,13 @@ enum CompanionMain {
                             let reward = try Recognition.reward(frame, kind: kind, heading: heading)
                             print("Live \(kind.rawValue) · \(reward.offers.compactMap(\.name).joined(separator: ", "))")
                         case .gameplay:
-                            print("Live gameplay HUD recognized.")
+                            let health = Recognition.playerHealthPercent(frame).map { "\($0)%" } ?? "unreadable"
+                            print("Live gameplay HUD recognized. Health \(health).")
+                            print(Surroundings.inspect(frame, includeScene: true).summary)
+                        case .menu:
+                            print("Game menu detected.")
+                        case .obscured(let reason):
+                            print(reason)
                         case .unknown(let reason):
                             print("Live screen unrecognized. \(reason)")
                         }
@@ -63,6 +83,8 @@ enum CompanionMain {
 
 struct CompanionApp: App {
     @StateObject private var model = CompanionModel()
+    @State private var cleanup: CleanupAction?
+    @State private var showingItemHistory = false
 
     var body: some Scene {
         WindowGroup("Azeroth Companion") {
@@ -79,29 +101,86 @@ struct CompanionApp: App {
                     content
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
-                    Text(model.status)
-                        .font(.callout)
+                    Text(model.gameConnection)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .padding(.horizontal, 18).padding(.top, 8)
+                    if let capture = model.treasureCaptureStatus {
+                        Text(capture).font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                    }
+                    if model.editingIncompleteSkills {
+                        Text("The bot will use the last complete skill set until you select six spells.")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18).padding(.top, 4)
+                    }
+                    if let warning = model.diagnosticsWarning {
+                        Text(warning)
+                            .textSelection(.enabled)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                    }
+                    HStack {
+                        Text(model.status)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Copy status message", systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(model.status, forType: .string)
+                        }
+                        .buttonStyle(.borderless)
+                        .labelStyle(.iconOnly)
+                        .help("Copy status message")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
                 }
                 .toolbar {
                     ToolbarItemGroup {
                         Button("Open Screenshot", systemImage: "photo") { openScreenshot() }
                             .disabled(model.busy)
-                        Button("Open Log", systemImage: "doc.text") { model.openLog() }
+                        Button("Launch Game", systemImage: "gamecontroller") { model.launchGame() }
+                            .disabled(model.busy)
+                        Menu("Logs & Cache", systemImage: "doc.text") {
+                            Button("Open Log") { model.openLog() }
+                            Button("Open Run Logs") { model.openRunLogs() }
+                            Divider()
+                            ForEach(CleanupAction.allCases) { action in
+                                Button(action.title + "…", role: .destructive) { cleanup = action }
+                                    .disabled(model.busy)
+                            }
+                        }
                         Button("macOS Permissions", systemImage: "lock.shield") { model.permission() }
                         if model.busy {
                             Button("Stop", systemImage: "stop.fill") { model.stop() }
                                 .keyboardShortcut(.escape, modifiers: [.command, .shift])
                         } else {
                             Button("Start Bot", systemImage: "play.fill") { model.startRun() }
-                                .disabled(model.selectedSpells.count != 6)
+                                .disabled(!model.canStartRun)
                         }
                     }
                 }
             }
+            .alert(cleanup?.title ?? "Clear Data", isPresented: Binding(
+                get: { cleanup != nil },
+                set: { if !$0 { cleanup = nil } }
+            ), presenting: cleanup) { action in
+                Button(action.title, role: .destructive) { model.clear(action) }
+                Button("Cancel", role: .cancel) {}
+            } message: { action in
+                Text(action.message)
+            }
             .frame(minWidth: 780, minHeight: 560)
+            .sheet(isPresented: $showingItemHistory) {
+                ItemHistoryView(model: model)
+            }
             .onAppear { model.monitorStop() }
             .onDisappear { model.removeStopMonitor() }
         }
@@ -138,9 +217,10 @@ struct CompanionApp: App {
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
                     classPicker
+                    setPicker("Skill Set", selection: $model.library.activeSkillSet)
                     Spacer()
-                    Button("Scan current class") { model.refreshSpells(currentClassOnly: true) }
-                    Button("Scan all classes") { model.refreshSpells() }
+                    Button("Scan current class") { model.refreshSpells(currentClassOnly: true) }.disabled(model.busy)
+                    Button("Scan all classes") { model.refreshSpells() }.disabled(model.busy)
                 }
                 HStack(spacing: 8) {
                     ForEach(0..<6) { slot in
@@ -156,6 +236,14 @@ struct CompanionApp: App {
                         }
                     }
                     Text("\(chosen.count) of 6 favorites").foregroundStyle(.secondary).padding(.leading, 6)
+                }
+                HStack {
+                    Picker("Primary spell", selection: $model.library.primaryID) {
+                        Text("None").tag(String?.none)
+                        ForEach(chosen) { entry in Text(entry.title).tag(Optional(entry.id)) }
+                    }.fixedSize().disabled(chosen.isEmpty)
+                    Text("Through rank 5, only a favorite two or more tiers rarer wins.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if entries.isEmpty {
                     Text("Open Character in Azeroth Survivors, scan the current class or all classes, then switch back to the game.")
@@ -177,7 +265,7 @@ struct CompanionApp: App {
                         .help(tooltip(entry))
                     }
                 }
-            }.padding(22).disabled(model.busy)
+            }.padding(22).disabled(model.configurationLocked)
         }
     }
 
@@ -190,11 +278,28 @@ struct CompanionApp: App {
                     ForEach(MovementMode.allCases) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
                 if mode != .standing {
+                    Toggle("Avoid dangerous attacks", isOn: $model.avoidDangerousAttacks)
+                    Text("Uses live attack warnings from games launched by Companion.")
+                        .font(.callout).foregroundStyle(.secondary)
                     Picker("Obstacle recovery", selection: $model.obstacleRecovery) {
-                        ForEach(ObstacleRecovery.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(ObstacleRecovery.allCases) { mode in
+                            Text(mode == .turnOnce ? "Turn once + jump" : mode.rawValue).tag(mode)
+                        }
                     }.pickerStyle(.segmented)
                 }
-                if mode == .circle || (mode == .forward && recovery != .off) {
+                if mode == .adaptive {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("Hunt flagged sub-bosses", isOn: $model.huntFlags)
+                        Stepper("Stop starting hunts \(model.bossCutoff) seconds before a boss",
+                                value: $model.bossCutoff, in: 1...300)
+                        Text("Use a north-up map and launch the game from Companion. The cutoff starts boss preparation. Active hunts continue until the guardian dies or the main boss arrives.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Toggle("Experimental crowd and XP steering", isOn: $model.observeScene)
+                        Text("Uses contrast, red bars and blue glows. Spell effects can cause false turns. Leave off for wide loops with health and boss awareness.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                if mode == .circle || mode == .adaptive || (mode == .forward && recovery != .off) {
                     HStack(spacing: 20) {
                         ZStack {
                             CircleShape().fill(.secondary.opacity(0.12))
@@ -213,7 +318,7 @@ struct CompanionApp: App {
                                     Text("Turn every \(seconds, format: .number.precision(.fractionLength(2))) seconds")
                                 }
                             }
-                            Button("Capture minimap") { model.previewMinimap() }
+                            Button("Capture minimap") { model.previewMinimap() }.disabled(model.busy)
                         }
                     }
                 }
@@ -228,12 +333,28 @@ struct CompanionApp: App {
                         value: $model.gameplayTimeoutSeconds, in: GameplayTimeout.secondsRange)
                 Text("Pauses movement while the gameplay HUD is unreadable. Resumes if it returns before the timeout; otherwise stops the bot.")
                     .font(.callout).foregroundStyle(.secondary)
-                HStack(spacing: 20) {
-                    Toggle("Press Esc at low health", isOn: $model.pauseAtLowHealth)
-                    Stepper("Health threshold \(model.healthThreshold)%", value: $model.healthThreshold, in: 1...100)
-                        .fixedSize().disabled(!model.pauseAtLowHealth)
+                if mode == .adaptive {
+                    let settings = model.adaptiveSettings
+                    HStack(spacing: 20) {
+                        Stepper("Escape below \(settings.escape)%", value: Binding(
+                            get: { model.adaptiveSettings.escape }, set: { model.escapeThreshold = $0 }),
+                            in: (settings.pause + 1)...100)
+                        Stepper("Pause and stop at \(settings.pause)%", value: Binding(
+                            get: { model.adaptiveSettings.pause }, set: { model.healthThreshold = $0 }),
+                            in: 1...(settings.escape - 1))
+                    }
+                } else {
+                    HStack(spacing: 20) {
+                        Toggle("Press Esc at low health", isOn: $model.pauseAtLowHealth)
+                        Stepper("Health threshold \(model.healthThreshold)%", value: $model.healthThreshold, in: 1...100)
+                            .fixedSize().disabled(!model.pauseAtLowHealth)
+                    }
                 }
-            }.padding(22).disabled(model.busy)
+                if mode == .adaptive || model.pauseAtLowHealth {
+                    Text("If three consecutive gameplay checks can’t read health, the bot sends Esc and stops.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }.padding(22).disabled(model.configurationLocked)
         }
     }
 
@@ -241,9 +362,54 @@ struct CompanionApp: App {
         Picker("Class", selection: $model.library.hero) {
             ForEach(HeroClass.allCases) { Text($0.rawValue).tag($0) }
         }.fixedSize().disabled(model.busy)
+            .help("The class must match the character in the current run.")
+    }
+
+    private func setPicker(_ label: String, selection: Binding<PreferenceSet>) -> some View {
+        Picker(label, selection: selection) {
+            ForEach(PreferenceSet.allCases) { set in
+                Text(String(set.rawValue)).tag(set)
+            }
+        }
+        .fixedSize()
+        .disabled(model.configurationLocked)
     }
 
     private var codex: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Item Codex").font(.title2.bold())
+                classPicker
+                Spacer()
+                Button("Item history…", systemImage: "clock.arrow.circlepath") { showingItemHistory = true }
+            }
+            if let warning = model.historyWarning { Text(warning).foregroundStyle(.orange).textSelection(.enabled) }
+            Toggle("Prefer new items", isOn: $model.preferNewItems)
+                .disabled(model.configurationLocked)
+                .help("Choose items that fill an empty slot before upgrades, then apply balanced priority.")
+            if let source = model.itemHistory.selection[model.library.hero.rawValue] {
+                HStack {
+                    Text(source == .recommendations ? "Recommended priority" : "Past run priority").font(.headline)
+                    Spacer()
+                    Button("Use Item Set \(model.library.activeItemSet.rawValue)") { model.selectHistory(nil) }
+                        .disabled(model.configurationLocked)
+                }
+                Text("After treasure preferences, follow list order within one tier of the rarest item. Higher-priority gear stays protected.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if source == .recommendations {
+                    RecommendationList(model: model, entries: model.itemHistory.recommendations(for: model.library.hero))
+                } else {
+                    List(Array(model.treasurePriority.enumerated()), id: \.offset) { index, name in
+                        Text("\(index + 1).  \(name)").help(model.library.itemHelp(name))
+                    }
+                }
+            } else {
+                itemSets
+            }
+        }.padding(22)
+    }
+
+    private var itemSets: some View {
         let hero = model.library.hero
         let groups = ["Rings", "Trinkets", "Amulets", hero.rawValue] + HeroClass.allCases.filter { $0 != hero }.map(\.rawValue)
         let selected = model.library.items.first { $0.id == model.selectedItem }
@@ -252,14 +418,10 @@ struct CompanionApp: App {
         let slots = model.library.itemSlots(for: hero)
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Item Codex").font(.title2.bold())
-                classPicker
+                setPicker("Item Set", selection: $model.library.activeItemSet)
                 Spacer()
                 Button("Refresh from game") { model.refreshItems() }.disabled(model.busy)
             }
-            Toggle("Prefer new items", isOn: $model.preferNewItems)
-                .disabled(model.busy)
-                .help("Give favorites that fill an empty slot priority over upgrades. Compare those favorites by rarity, then list order.")
             HStack(alignment: .top, spacing: 8) {
                 ForEach(ItemSlot.allCases, id: \.self) { slot in
                     VStack(spacing: 5) {
@@ -298,14 +460,14 @@ struct CompanionApp: App {
                                         if favoriteIDs.contains(entry.id) {
                                             Image(systemName: "star.fill").foregroundStyle(.yellow)
                                         }
-                                    }.tag(entry.id)
+                                    }.tag(entry.id).help(tooltip(entry))
                                 }
                             }
                         }
                     }.frame(minWidth: 230, idealWidth: 285)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Treasure priority").font(.headline)
-                            .help("Higher rarity wins among eligible favorites. List order breaks ties.")
+                            .help("Choose by priority within one tier of the rarest eligible item.")
                         if favorites.isEmpty {
                             Text("Select an item to add it to your favorites.").foregroundStyle(.secondary)
                         } else {
@@ -322,7 +484,7 @@ struct CompanionApp: App {
                                     if model.library.canFavorite(entry, for: hero) {
                                         Button(favoriteIDs.contains(entry.id) ? "Remove favorite" : "Favorite for \(hero.rawValue)") {
                                             model.library.toggleItem(entry, for: hero)
-                                        }.disabled(model.busy)
+                                        }.disabled(model.configurationLocked)
                                     }
                                     Text(entry.details.joined(separator: "\n")).textSelection(.enabled)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -331,7 +493,7 @@ struct CompanionApp: App {
                     }.frame(minWidth: 230, maxWidth: .infinity, alignment: .leading)
                 }
             }
-        }.padding(22)
+        }
     }
 
     private func favoriteOrder(_ favorites: [CatalogEntry], for hero: HeroClass) -> some View {
@@ -347,7 +509,7 @@ struct CompanionApp: App {
                                 icon(entry, size: 20)
                                 Text(entry.title).lineLimit(1)
                             }
-                        }.buttonStyle(.plain).help(entry.title)
+                        }.buttonStyle(.plain).help(tooltip(entry))
                         Spacer()
                         priorityButton("Move up", icon: "chevron.up", index: index, target: index - 1,
                                        favorites: favorites, hero: hero)
@@ -367,7 +529,7 @@ struct CompanionApp: App {
             model.library.swapItemPriority(favorites[index].id, with: favorites[target].id, for: hero)
         } label: {
             Image(systemName: icon).accessibilityLabel(label)
-        }.help(label).disabled(model.busy || !favorites.indices.contains(target))
+        }.help(label).disabled(model.configurationLocked || !favorites.indices.contains(target))
     }
 
     private func reward(_ kind: RewardKind) -> some View {
@@ -376,15 +538,48 @@ struct CompanionApp: App {
                 Text(kind.rawValue).font(.title2.bold())
                 if kind == .spell {
                     Toggle("Prefer new favorite spells", isOn: $model.preferNewSpells)
-                        .disabled(model.busy)
-                        .help("Learn a new favorite before upgrading a known favorite, even if the upgrade has higher rarity.")
+                        .disabled(model.configurationLocked)
+                        .help("Applies when the primary spell is absent, unassigned or past rank 5.")
                 } else {
+                    Button("Item history…", systemImage: "clock.arrow.circlepath") { showingItemHistory = true }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Legendary amulet upgrades").font(.headline)
+                        Picker("Minimum rarity for a competing favorite ring or trinket", selection: $model.preferOverAmuletUpgrade) {
+                            Text("Off").tag(Rarity?.none)
+                            ForEach(Rarity.allCases, id: \.rawValue) { rarity in
+                                Text(rarity == .legendary ? "Legendary only" : "\(rarity.title) or better")
+                                    .tag(Optional(rarity))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .disabled(model.configurationLocked)
+                        Toggle("Ask me when a ring or trinket meets this minimum", isOn: $model.askBeforeAmuletUpgrade)
+                            .disabled(model.configurationLocked || model.preferOverAmuletUpgrade == nil)
+                        Text("The bot can upgrade a Legendary amulet you wear even if it’s unlisted. Turn off the checkbox to pick a qualifying ring or trinket automatically.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Toggle("Wait for unlisted amulets", isOn: $model.waitForUnlistedAmulet)
+                        .disabled(model.configurationLocked)
+                        .help("Choose manually for unlisted amulets at or above the selected rarity. Upgrades to your worn Legendary amulet are exempt.")
+                    Picker("Minimum rarity for unlisted amulets", selection: $model.unlistedAmuletMinimumRarity) {
+                        ForEach(Rarity.allCases.reversed(), id: \.rawValue) { rarity in
+                            Text(rarity == .legendary ? "Legendary" : "\(rarity.title) or better").tag(rarity)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(model.configurationLocked || !model.waitForUnlistedAmulet)
                     Toggle("Let the bot replace worn amulets with Legendary amulets", isOn: $model.autoReplaceLegendaryAmulets)
-                        .disabled(model.busy)
+                        .disabled(model.configurationLocked)
                         .help("Use your treasure rules for Legendary amulet replacements. Leave this off to choose in the game.")
+                    VStack(alignment: .leading, spacing: 5) {
+                        Toggle("Confirm amulet swaps automatically", isOn: $model.autoConfirmAmuletSwaps)
+                            .disabled(model.configurationLocked)
+                        Text("The bot skips lower-rank replacements. When enabled, it presses Enter after verifying its own pick. Turn this off to confirm or cancel yourself.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 if let reward = model.reward, reward.kind == kind {
-                    Text(model.feedback).font(.headline)
+                    Text(model.feedback).font(.headline).textSelection(.enabled)
                     HStack(alignment: .top, spacing: 10) {
                         ForEach(reward.offers) { offer in
                             VStack(alignment: .leading, spacing: 5) {
@@ -396,7 +591,10 @@ struct CompanionApp: App {
                                 } else if let rank = offer.rank {
                                     Text("Rank \(rank)").font(.callout)
                                 }
-                                if let replaces = offer.replaces { Text("Replaces \(replaces)").font(.callout) }
+                                if let replaces = offer.replaces {
+                                    Text("Replaces \(replaces)" + (offer.replacesRank.map { " · Rank \($0)" } ?? ""))
+                                        .font(.callout)
+                                }
                             }
                             .padding(12).frame(maxWidth: .infinity, minHeight: 105, alignment: .topLeading)
                             .background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
@@ -408,7 +606,7 @@ struct CompanionApp: App {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("I verified that numbered rerolls spend a free charge", isOn: $model.verifiedRerolls)
-                    .disabled(model.busy)
+                    .disabled(model.configurationLocked)
                     .help("Confirm in the game that the count drops without spending gold. Paid rerolls always require a manual choice.")
             }.frame(maxWidth: .infinity, alignment: .leading).padding(22)
         }
@@ -430,3 +628,174 @@ struct CompanionApp: App {
 }
 
 private typealias CircleShape = SwiftUI.Circle
+
+private extension Library {
+    func itemHelp(_ name: String) -> String {
+        guard let item = historyItem(named: name), !item.details.isEmpty else {
+            return "\(name)\nRefresh the Item Codex to scan item details."
+        }
+        return ([name] + item.details).joined(separator: "\n")
+    }
+}
+
+private struct RecommendationList: View {
+    @ObservedObject var model: CompanionModel
+    let entries: [ItemHistory.Recommendation]
+
+    var body: some View {
+        let removed = model.itemHistory.removedItems(for: model.library.hero)
+        List(Array(entries.enumerated()), id: \.element.name) { index, entry in
+            HStack(spacing: 8) {
+                Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.name).fontWeight(.medium)
+                    let stats = ItemDetails(rank: entry.rank, rarity: entry.rarity)
+                    Text("\(entry.count) \(entry.count == 1 ? "run" : "runs") · \(stats.label)")
+                        .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .help(model.library.itemHelp(entry.name))
+                Button("Remove") { model.setRecommendationRemoved(true, name: entry.name) }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Remove \(entry.name) from recommendations")
+                    .help("Remove from \(model.library.hero.rawValue) recommendations. Keep the recorded picks.")
+                    .disabled(model.configurationLocked)
+            }.padding(.vertical, 3)
+        }
+        .overlay {
+            if entries.isEmpty {
+                Text(removed.isEmpty ? "Review a run to add missing picks." : "No active recommendations.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if !removed.isEmpty {
+            Menu("Restore (\(removed.count))") {
+                ForEach(removed, id: \.self) { name in
+                    Button(name) { model.setRecommendationRemoved(false, name: name) }
+                }
+            }.fixedSize().disabled(model.configurationLocked)
+        }
+    }
+}
+
+private struct ItemHistoryView: View {
+    @ObservedObject var model: CompanionModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedRun: UUID?
+
+    private var hero: HeroClass { model.library.hero }
+    private var history: ItemHistory { model.itemHistory }
+
+    var body: some View {
+        let runs = history.runs(for: hero)
+        let selected = runs.first { $0.id == selectedRun } ?? runs.first
+        let recommended = history.recommendations(for: hero)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("\(hero.rawValue) item history").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            if let warning = model.historyWarning { Text(warning).foregroundStyle(.orange).textSelection(.enabled) }
+            if let run = selected {
+                HStack(alignment: .top, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Recommended").font(.headline)
+                        Text("Runs chosen, then highest rank, best rarity and most recent pick.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        RecommendationList(model: model, entries: recommended)
+                        useButton("Use recommendations", .recommendations, empty: recommended.isEmpty)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Run", selection: Binding(get: { run.id }, set: { selectedRun = $0 })) {
+                            ForEach(runs) { item in
+                                let count = item.suggestionCount
+                                let suffix = count == 0 ? "" : " · \(count) to review"
+                                Text(item.finished.formatted(date: .abbreviated, time: .standard) + suffix).tag(item.id)
+                            }
+                        }
+                        Text("\(run.names.count) of \(run.picks.count) choices recorded · \(run.outcome.replacingOccurrences(of: "_", with: " "))")
+                            .font(.callout).foregroundStyle(.secondary)
+                        List {
+                            let indices = Array(run.picks.indices)
+                            let suggested = indices.filter { run.suggestion(at: $0) != nil }
+                            if !suggested.isEmpty {
+                                Section("Suggestions · confirm to include") {
+                                    ForEach(suggested, id: \.self) { index in
+                                        historyRow(run, index: index)
+                                    }
+                                }
+                            }
+                            Section("Choices") {
+                                ForEach(indices.filter { !suggested.contains($0) }, id: \.self) { index in
+                                    historyRow(run, index: index)
+                                }
+                            }
+                        }.id(run.id)
+                        Text("Review missing or incorrect picks. The first pick of each item sets its order.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        useButton("Use this run", .run(run.id), empty: run.names.isEmpty)
+                    }
+                }
+                if history.selection[hero.rawValue] != nil {
+                    Button("Return to Item Set \(model.library.activeItemSet.rawValue)") { model.selectHistory(nil) }
+                        .disabled(model.configurationLocked)
+                }
+            } else {
+                ContentUnavailableView("No Treasure history yet", systemImage: "clock",
+                    description: Text("Finish a bot run with Treasure choices to see them here."))
+            }
+        }
+        .padding(22)
+        .frame(width: 760, height: 510)
+        .onAppear {
+            if case .run(let id) = history.selection[hero.rawValue] { selectedRun = id }
+            else { selectedRun = runs.first { $0.suggestionCount > 0 }?.id ?? runs.first?.id }
+        }
+    }
+
+    private func historyRow(_ run: TreasureRun, index: Int) -> some View {
+        let pick = run.picks[index]
+        let suggestion = run.suggestion(at: index)
+        let title = pick.name ?? (pick.source == .excluded ? "Excluded" : "Choose item…")
+        func review(_ slot: Int?) {
+            model.reviewPick(runID: run.id, pickID: pick.id, slot: slot)
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(pick.offerID.map { "#\($0)" } ?? "\(index + 1).").monospacedDigit().foregroundStyle(.secondary)
+                Menu {
+                    ForEach(pick.cards.indices, id: \.self) { i in
+                        if !pick.cards[i].isEmpty {
+                            Button("\(i + 1). \(pick.cards[i]) · \(pick.stats(at: i + 1).label)") { review(i + 1) }
+                        }
+                    }
+                    Divider()
+                    Button("Exclude from list") { review(nil) }
+                } label: {
+                    Text(suggestion == nil ? title : "Choose a different card…")
+                }
+                .help((pick.name ?? suggestion?.name).map(model.library.itemHelp) ?? "Choose the item you took.")
+            }
+            if let suggestion {
+                Text("Card \(suggestion.slot) · \(suggestion.name)").fontWeight(.medium)
+                Text("\(pick.stats(at: suggestion.slot).label) · Offered at rank \(suggestion.rank + 1) in #\(suggestion.nextOffer)")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Button("Confirm") { review(suggestion.slot) }
+                    Button("Dismiss") { review(nil) }
+                }.buttonStyle(.bordered)
+            } else if let slot = pick.slot {
+                Text("\(pick.stats(at: slot).label) · \(pick.source.rawValue.capitalized)")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }.disabled(model.configurationLocked).padding(.vertical, 3)
+    }
+
+    private func useButton(_ title: String, _ selection: ItemHistory.Selection, empty: Bool) -> some View {
+        let active = history.selection[hero.rawValue] == selection
+        return Button(active ? "In use" : title) { model.selectHistory(selection) }
+            .disabled(active || empty || model.configurationLocked)
+    }
+}

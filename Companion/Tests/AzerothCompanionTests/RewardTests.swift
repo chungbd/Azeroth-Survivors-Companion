@@ -9,6 +9,25 @@ final class RewardTests: XCTestCase {
         Offer(id: 3, name: "Lightning Arc", rarity: .rare, rank: 3)
     ], reroll: .charges(2), heading: "Level-Up")
 
+    func testPrimaryRankAndRarityBoundaries() {
+        var hand = spellReward
+        func pick(_ primary: String? = "Lightning Arc") -> Decision {
+            decide(hand, preferred: ["embershield","icespear","lightningarc"], freeChargesVerified: true,
+                   primarySpell: primary, preferNewSpells: true)
+        }
+        hand.offers[2].rank = 5
+        hand.offers[0].rarity = .epic
+        XCTAssertTrue(pick().message.hasPrefix("Pick 3"))
+        hand.offers[1].rarity = .legendary
+        XCTAssertTrue(pick().message.hasPrefix("Pick 2"))
+        hand.offers[2].rank = 6
+        XCTAssertTrue(pick().message.hasPrefix("Pick 1"))
+        hand.offers[2].rank = nil
+        guard case .wait = pick() else { return XCTFail("Unknown primary rank") }
+        XCTAssertTrue(pick(nil).message.hasPrefix("Pick 1"))
+        XCTAssertTrue(pick("Absent").message.hasPrefix("Pick 1"))
+    }
+
     func testSpellCardReadsWrappedNameAndRank() {
         let rarity = TextLine(text: "RARE", center: CGPoint(x: 958, y: 1000))
         let name = [TextLine(text: "Ember", center: CGPoint(x: 958, y: 1050)),
@@ -89,6 +108,46 @@ final class RewardTests: XCTestCase {
         XCTAssertFalse(offer.replacementUnclear)
     }
 
+    func testTallTreasureReadsBottomLineAfterContrastRetry() throws {
+        func line(_ text: String, _ y: CGFloat) -> TextLine {
+            TextLine(text: text, center: CGPoint(x: 1680, y: y))
+        }
+        for (name, type, footer) in [("Band of Accuria", "Ring", "Upgrades a ring you wear"),
+                                     ("Charm of the Fated Hour", "Amulet", "Empowers your amulet")] {
+            let card = try Recognition.readCard(id: 2, kind: .item) { region, single, contrast in
+                if region.minY > 1650 {
+                    XCTAssertTrue(single)
+                    return [line(footer, 1712)]
+                }
+                if single { return [line("BIPIC", 1100)] }
+                return [line("RANK 3", 750), line(contrast ? "EPIC" : "BIPIC", 1100),
+                        line(name, 1160), line(type, 1250), line("ee", 1700)]
+            }
+            XCTAssertEqual(card.name, name)
+            XCTAssertEqual(card.rarity, .epic)
+            XCTAssertFalse(card.replacementUnclear)
+            XCTAssertFalse(card.fillsEmptySlot)
+            XCTAssertEqual(card.rank, 3)
+        }
+    }
+
+    func testUnknownSlotOnlyBlocksAnEmptySlotPickIfItCouldWin() {
+        var hand = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Gem", rarity: .rare, fillsEmptySlot: true),
+            Offer(id: 2, name: "Ring", rarity: .common, replacementUnclear: true),
+            Offer(id: 3, name: "Charm", rarity: .epic, rank: 3)
+        ], reroll: .paid, heading: "Treasure")
+        func pick() -> Decision {
+            decide(hand, itemPriority: ["ring", "gem", "charm"], freeChargesVerified: false, preferNewItems: true)
+        }
+        guard case .choose(let card) = pick() else { return XCTFail("Verified Gem outranks Ring") }
+        XCTAssertEqual(card.id, 1)
+        hand.offers[1].rarity = .rare
+        guard case .wait = pick() else { return XCTFail("An empty Ring would win by priority") }
+        hand.offers[0].fillsEmptySlot = false
+        guard case .wait = pick() else { return XCTFail("An empty Ring could beat both upgrades") }
+    }
+
     func testSplitCodexAmuletTitleMatchesEmptySlotOffer() throws {
         let amulet = CatalogEntry(id: "Amulets/3", name: "Pristine Enchanted South Seas", group: "Amulets",
                                   details: ["&", "Kelp", "Common amulet"])
@@ -147,6 +206,77 @@ final class RewardTests: XCTestCase {
         guard case .wait = decision else { return XCTFail(decision.message) }
     }
 
+    func testRetryKeepsOriginalTiedSpellOnlyWhileStillEligible() {
+        var reward = Reward(kind: .spell, offers: [
+            Offer(id: 1, name: "Exorcism", rarity: .common, rank: 1, isNewSpell: true),
+            Offer(id: 2, name: "Holy Wrath", rarity: .common, rank: 3),
+            Offer(id: 3, name: "Redemption", rarity: .common, rank: 3)
+        ], reroll: .charges(3), heading: "Level 8")
+        func choice() -> Int? {
+            let result = decide(reward, preferred: ["holywrath", "redemption"], freeChargesVerified: false,
+                                retrySlot: 3, chooseTie: { $0[0] })
+            guard case .choose(let card) = result else { return nil }
+            return card.id
+        }
+        XCTAssertEqual(choice(), 3)
+        reward.offers[1].rarity = .rare
+        XCTAssertEqual(choice(), 2)
+    }
+
+    func testTreasureSkipsProtectedPendantAndRanksOnlyKnownFavorites() {
+        let charm = "Charm of the Fated Hour: Redemption"
+        var reward = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Earthstrike", rarity: .common, rank: 2),
+            Offer(id: 2, name: "Quick Strike Ring", rarity: .epic, rank: 2),
+            Offer(id: 3, name: "Malice Stone Pendant", rarity: .epic, isAmulet: true, replaces: charm)
+        ], reroll: .charges(3), heading: "Guardian hoard")
+        func pick() -> Decision {
+            decide(reward, itemPriority: [nameKey(charm), "malicestonependant", "quickstrikering",
+                                          "talismanofephemeralpower"], freeChargesVerified: true, preferNewItems: true)
+        }
+        guard case .choose(let ring) = pick() else { return XCTFail("Expected safe ring upgrade") }
+        XCTAssertEqual(ring.id, 2)
+        reward.offers[0].name = "Talisman of Ephemeral Power"
+        reward.offers[1].name = "Earthstrike"
+        guard case .choose(let trinket) = pick() else { return XCTFail("Expected safe trinket upgrade") }
+        XCTAssertEqual(trinket.id, 1)
+        reward.offers[0].replacementUnclear = true
+        guard case .wait = pick() else { return XCTFail("Unverified replacement must wait") }
+        reward.offers[0].name = "Unknown"
+        guard case .wait = pick() else { return XCTFail("Do not reroll a protected hand") }
+    }
+
+    func testUnlistedAmuletPausesAtOrAboveSelectedRarity() {
+        var reward = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Legendary Charm", rarity: .legendary, rank: 1, isAmulet: true,
+                  replaces: "Old Amulet", replacesRank: 1),
+            Offer(id: 2, name: "Silver Ring", rarity: .epic, rank: 1),
+            Offer(id: 3, name: "Iron Ring", rarity: .common, rank: 2)
+        ], reroll: .charges(3), heading: "Treasure")
+        func pick(list: [String], minimum: Rarity? = .legendary) -> Decision {
+            decide(reward, itemPriority: list, freeChargesVerified: true,
+                   autoReplaceLegendaryAmulets: true, unlistedAmuletMinimumRarity: minimum)
+        }
+        guard case .wait = pick(list: ["silverring"]),
+              case .wait = pick(list: ["otherfavorite"]),
+              case .choose(let listed) = pick(list: ["legendarycharm", "silverring"]),
+              case .wait = pick(list: ["silverring"], minimum: .epic),
+              case .choose(let disabled) = pick(list: ["silverring"], minimum: nil)
+        else { return XCTFail("Wait only for amulets outside the list that meet the enabled minimum") }
+        XCTAssertEqual(listed.id, 1)
+        XCTAssertEqual(disabled.id, 2)
+        reward.offers[0].rarity = .epic
+        guard case .wait = pick(list: ["silverring"], minimum: .epic),
+              case .choose(let belowMinimum) = pick(list: ["silverring"]) else {
+            return XCTFail("An Epic amulet should pause at Epic and leave preferences in effect at Legendary")
+        }
+        XCTAssertEqual(belowMinimum.id, 2)
+        reward.offers[0].rarity = nil
+        guard case .choose = pick(list: ["silverring"], minimum: .common) else {
+            return XCTFail("The amulet must have a known rarity to meet the minimum")
+        }
+    }
+
     func testTreasureProtectsWornFavoritesEvenWhenTheOfferIsRarer() {
         let reward = Reward(kind: .item, offers: [
             Offer(id: 1, name: "Silver Ring", rarity: .epic, rank: 1, replaces: "Gold Ring"),
@@ -160,10 +290,58 @@ final class RewardTests: XCTestCase {
 
         let protected = decide(reward, itemPriority: ["goldring", "silverring", "jadetrinket"],
                                freeChargesVerified: false)
-        guard case .wait = protected else { return XCTFail(protected.message) }
+        guard case .choose(let fallback) = protected else { return XCTFail(protected.message) }
+        XCTAssertEqual(fallback.id, 2)
+        let blocked = decide(reward, itemPriority: ["goldring", "silverring"], freeChargesVerified: true)
+        guard case .wait = blocked else { return XCTFail(blocked.message) }
     }
 
-    func testTreasureRanksFavoriteItemsByRarityThenPriority() {
+    func testWornLegendaryAmuletYieldsToFavoriteAtMinimumRarity() {
+        var hand = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Charm", rarity: .legendary, rank: 9, isAmulet: true),
+            Offer(id: 2, name: "Band of Accuria", rarity: .epic, rank: 3),
+            Offer(id: 3, name: "Ring", rarity: .uncommon, rank: 3)
+        ], reroll: .paid, heading: "Treasure")
+        func pick(_ threshold: Rarity?, _ priority: [String] = ["charm", "bandofaccuria", "ring"]) -> Int? {
+            let result = decide(hand, itemPriority: priority, freeChargesVerified: false,
+                                preferNewItems: true, preferOverAmuletUpgrade: threshold, askBeforeAmuletUpgrade: false)
+            guard case .choose(let winner) = result else { return nil }
+            return winner.id
+        }
+        XCTAssertEqual(pick(.epic), 2)
+        XCTAssertEqual(pick(.legendary), 1)
+        XCTAssertEqual(pick(nil), 1)
+        XCTAssertEqual(pick(.epic, ["charm", "ring"]), 1)
+        XCTAssertEqual(pick(.uncommon, ["charm", "ring"]), 3)
+        hand.offers[2].rarity = .epic
+        XCTAssertEqual(pick(.epic, ["charm", "ring", "bandofaccuria"]), 3)
+        hand.offers[2].rarity = .legendary
+        XCTAssertEqual(pick(.epic), 2, "Both rings meet the minimum and differ by only one tier")
+        hand.offers[2].rarity = .common
+        hand.offers[0].fillsEmptySlot = true
+        hand.offers[0].rank = 1
+        XCTAssertEqual(pick(.epic), 1)
+        hand.offers[0].fillsEmptySlot = false
+        hand.offers[0].replaces = "Old amulet"
+        XCTAssertNil(pick(.epic))
+        hand.offers[0].replaces = nil
+        hand.offers[0].replacementUnclear = true
+        XCTAssertNil(pick(.epic))
+    }
+
+    func testAmuletPreferenceStillProtectsHigherPriorityWornGear() {
+        let hand = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Charm", rarity: .legendary, rank: 9, isAmulet: true),
+            Offer(id: 2, name: "Band", rarity: .epic, rank: 1, replaces: "Better Ring"),
+            Offer(id: 3, name: "Gem", rarity: .rare, rank: 3)
+        ], reroll: .paid, heading: "Treasure")
+        let action = decide(hand, itemPriority: ["betterring", "band", "charm", "gem"],
+                            freeChargesVerified: false, preferOverAmuletUpgrade: .epic)
+        guard case .choose(let fallback) = action else { return XCTFail(action.message) }
+        XCTAssertEqual(fallback.id, 1, "Protect the ring and keep the eligible amulet upgrade")
+    }
+
+    func testTreasureRanksFavoritesWithinOneTierOfBest() {
         var reward = Reward(kind: .item, offers: [
             Offer(id: 1, name: "Talisman of Ephemeral Power", rarity: .rare, rank: 2),
             Offer(id: 2, name: "Master Dragonslayer's Ring", rarity: .uncommon),
@@ -175,7 +353,7 @@ final class RewardTests: XCTestCase {
         }
 
         XCTAssertTrue(decision().message.hasPrefix("Pick 3"))
-        XCTAssertTrue(decision(priority.filter { $0 != "handofjustice" }).message.hasPrefix("Pick 1"))
+        XCTAssertTrue(decision(priority.filter { $0 != "handofjustice" }).message.hasPrefix("Pick 2"))
         reward.offers[1].rarity = .epic
         XCTAssertTrue(decision().message.hasPrefix("Pick 2"))
     }

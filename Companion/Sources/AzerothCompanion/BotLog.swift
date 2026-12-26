@@ -8,6 +8,13 @@ struct BotLog {
     let url: URL
     var previousURL: URL { url.deletingLastPathComponent().appendingPathComponent("bot.previous.log") }
 
+    func clear() throws {
+        for file in [url, previousURL] {
+            do { try FileManager.default.removeItem(at: file) }
+            catch CocoaError.fileNoSuchFile {}
+        }
+    }
+
     func prepare() throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: url.path) {

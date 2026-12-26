@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 bundle="$PWD/Azeroth Companion.app"
+if [[ "${1:-}" == "--preview" ]]; then bundle="$PWD/.build/Preview.app"; fi
 keychain="$HOME/Library/Keychains/login.keychain-db"
 signer=$(/usr/bin/security find-identity -p codesigning "$keychain" |
     awk '/"Azeroth Companion Local Signing"/ { print $2 }' | sort -u)

@@ -156,10 +156,13 @@ enum Assertions {
         try require(steer(initialMap, 0) == .circle, "First minimap frame sets a baseline")
         try require(steer(jitter, 250) == .circle, "Wait before reacting to a small shift")
         try require(steer(nil, 600) == .circle, "Allow one missing frame")
-        try require(steer(jitter, 800) == .quarterTurn, "Jitter and one missing frame preserve the stall")
+        try require(steer(jitter, 800) == .circle, "Allow another comparison for small movement")
+        try require(steer(jitter, 950) == .quarterTurn, "Persistent jitter and one missing frame preserve the stall")
         try require(steer(initialMap, 1_400) == .forward, "After turning, drive straight for a fresh measurement")
         try require(steer(blank, 1_900) == .forward, "Allow an unreadable minimap while checking for escape")
-        try require(steer(jitter, 2_200) == .quarterTurn, "Turn again when forward progress is still blocked")
+        try require(steer(jitter, 2_200) == .forward, "One small step after a missed reading needs confirmation")
+        try require(steer(jitter, 2_280) == .forward, "Confirm small movement after a recovery turn")
+        try require(steer(jitter, 2_400) == .quarterTurn, "Turn again when forward progress is still blocked")
         try require(steer(initialMap, 2_800) == .forward, "Check progress after the second turn")
         try require(steer(progress, 3_100) == .circle, "Resume regular steering after confirmed progress")
         try require(steer(nil, 3_500) == .circle && steer(nil, 3_800) == .circle, "Missing frames alone cannot trigger a turn")
@@ -250,6 +253,8 @@ enum Assertions {
         else {
             throw CompanionError.message("Assertion failed: pause for Legendary amulet replacements before choosing or rerolling.")
         }
+        chest.offers[0].rank = 1
+        chest.offers[0].replacesRank = 1
         guard case .choose(let pick) = decide(chest, itemPriority: priorities, freeChargesVerified: true,
                                               autoReplaceLegendaryAmulets: true), pick.id == amulet.id,
               case .wait = decide(chest, itemPriority: Array(priorities.reversed()), freeChargesVerified: true,
@@ -278,13 +283,15 @@ enum Assertions {
         }
         var original = Library()
         original.items = items
-        original.favorites = ["Mage": ["Frostbolt"]]
+        original.setSpells(["Frostbolt"], for: .mage)
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
         guard var legacy = try JSONSerialization.jsonObject(with: encoder.encode(original)) as? [String: Any] else {
             throw CompanionError.message("Could not create the legacy loadout fixture.")
         }
-        legacy.removeValue(forKey: "rankedItems")
+        legacy.removeValue(forKey: "skillSets")
+        legacy.removeValue(forKey: "itemSets")
+        legacy["favorites"] = ["Mage": ["Frostbolt"]]
         legacy["preferredItems"] = items.map(\.id)
         let shared = try decoder.decode(Library.self, from: JSONSerialization.data(withJSONObject: legacy))
         try require(shared.favoriteItems(for: .mage).map(\.id) == ["0", "1", "2", "3", "4", "5", "6", "7"],
@@ -310,7 +317,7 @@ enum Assertions {
         try require(ItemSlot.allCases.compactMap { slots[$0]?.id } == ["2", "1", "3", "5", "6"],
                     "Show the best two rings, two trinkets and one amulet")
         try require(restored.favoriteItems(for: .warrior).map(\.id) == ["7"]
-                    && restored.favorites == original.favorites, "Preserve other class loadouts and spell favorites")
+                    && restored.selectedSpells(for: .mage) == original.selectedSpells(for: .mage), "Preserve other class loadouts and spell favorites")
     }
 
     static func checkLog() throws {

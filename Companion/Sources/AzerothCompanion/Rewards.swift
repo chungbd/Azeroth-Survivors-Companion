@@ -16,7 +16,7 @@ enum HeroClass: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-enum Rarity: Int, CaseIterable {
+enum Rarity: Int, CaseIterable, Codable {
     case common, uncommon, rare, epic, legendary
 
     var title: String { String(describing: self).capitalized }
@@ -46,8 +46,19 @@ struct Offer: Identifiable {
     var fillsEmptySlot = false
     var isAmulet = false
     var replaces: String?
+    var replacesRank: Int?
     var replacementUnclear = false
     var lines: [String] = []
+
+    var upgradesWornLegendaryAmulet: Bool {
+        isAmulet && rarity == .legendary && !fillsEmptySlot && replaces == nil && !replacementUnclear
+    }
+
+    var canReplaceAmulet: Bool {
+        guard isAmulet, replaces != nil, !replacementUnclear, !fillsEmptySlot,
+              let rank, let replacesRank, replacesRank > 0 else { return false }
+        return rank >= replacesRank
+    }
 }
 
 struct Reward {
@@ -56,10 +67,29 @@ struct Reward {
     var reroll: Reroll
     var heading: String
 
+    // Only supplement missing slot information when the entire hand agrees.
+    // Replacement names must come from the game log.
+    mutating func verifyItemSlots(with visible: Reward) {
+        guard kind == .item, visible.kind == .item, offers.count == 3, visible.offers.count == 3,
+              zip(offers, visible.offers).allSatisfy({ logged, card in
+                  guard let name = logged.name, let shown = card.name, let rarity = logged.rarity else { return false }
+                  return logged.id == card.id && nameKey(name) == nameKey(shown) && rarity == card.rarity
+              }) else { return }
+        for index in offers.indices where offers[index].replacementUnclear {
+            let card = visible.offers[index]
+            guard !card.replacementUnclear, card.replaces == nil else { continue }
+            let footer = nameKey(card.lines.suffix(3).joined())
+            guard card.fillsEmptySlot || footer.contains("upgrades") || footer.contains("empowersyouramulet") else { continue }
+            offers[index].fillsEmptySlot = card.fillsEmptySlot
+            offers[index].replacementUnclear = false
+        }
+    }
+
     var fingerprint: String {
         let cards = offers.flatMap { offer in
             [offer.name.map(nameKey) ?? "", offer.rarity?.title ?? "", String(offer.rank ?? 0), String(offer.isNewSpell),
-             String(offer.fillsEmptySlot), String(offer.isAmulet), offer.replaces.map(nameKey) ?? "", String(offer.replacementUnclear)]
+             String(offer.fillsEmptySlot), String(offer.isAmulet), offer.replaces.map(nameKey) ?? "",
+             String(offer.replacesRank ?? 0), String(offer.replacementUnclear)]
         }
         return ([kind.rawValue, heading, reroll.label] + cards).joined(separator: "|")
     }
@@ -90,26 +120,37 @@ func nameKey(_ name: String) -> String {
 
 func decide(
     _ reward: Reward, preferred: Set<String> = [], itemPriority: [String] = [], freeChargesVerified: Bool,
-    preferNewSpells: Bool = false, preferNewItems: Bool = false, autoReplaceLegendaryAmulets: Bool = false,
+    primarySpell: String? = nil, preferNewSpells: Bool = false, preferNewItems: Bool = false, autoReplaceLegendaryAmulets: Bool = false,
+    preferOverAmuletUpgrade: Rarity? = .epic, askBeforeAmuletUpgrade: Bool = true,
+    unlistedAmuletMinimumRarity: Rarity? = nil, retrySlot: Int? = nil,
     chooseTie: ([Offer]) -> Offer = { $0.randomElement()! }
 ) -> Decision {
-    // Treasure 1: any possible Legendary amulet replacement needs manual review unless explicitly enabled.
+    let priority = reward.kind == .item ? itemPriority : []
+    let preferred = priority.isEmpty ? preferred : Set(priority)
+    if reward.kind == .item, let minimum = unlistedAmuletMinimumRarity,
+       let amulet = reward.offers.first(where: { card in
+           guard card.isAmulet, !card.upgradesWornLegendaryAmulet,
+                 let rarity = card.rarity, rarity.rawValue >= minimum.rawValue else { return false }
+           return card.name.map { !preferred.contains(nameKey($0)) } ?? true
+       }) {
+        return .wait("Unlisted amulet · \(amulet.name ?? "Unknown amulet"). Choose in the game.")
+    }
+    // Any possible Legendary amulet replacement needs review unless explicitly enabled.
     if reward.kind == .item, !autoReplaceLegendaryAmulets,
        let replacement = reward.offers.first(where: {
            $0.isAmulet && $0.rarity == .legendary && ($0.replaces != nil || $0.replacementUnclear)
        }) {
         return .reviewAmulet(replacement)
     }
-    // Treasure 2: require the hero's favorites and three readable names before choosing or rerolling.
-    let priority = reward.kind == .item ? itemPriority : []
-    let preferred = priority.isEmpty ? preferred : Set(priority)
     guard !preferred.isEmpty else { return .wait("No preferences set. Choose in the game.") }
     guard reward.offers.count == 3, reward.offers.allSatisfy({ $0.name != nil }) else {
         return .wait("Some card names are unreadable. Choose in the game.")
     }
-    // Treasure 3: consider only favorites; with no match, use a verified free reroll or pause.
+    // A manually equipped Legendary amulet can be upgraded before it enters item history.
+    // This exception never adds its name to the list for a future swap.
     var matches = reward.offers.filter { offer in
-        offer.name.map { preferred.contains(nameKey($0)) } ?? false
+        (reward.kind == .item && offer.upgradesWornLegendaryAmulet) ||
+            (offer.name.map { preferred.contains(nameKey($0)) } ?? false)
     }
     guard !matches.isEmpty else {
         if case let .charges(count) = reward.reroll, count > 0 {
@@ -117,23 +158,93 @@ func decide(
         }
         return .wait("No preferred offer or free reroll. Choose in the game.")
     }
-    if reward.kind == .spell && preferNewSpells {
-        let newSpells = matches.filter(\.isNewSpell)
-        if !newSpells.isEmpty { matches = newSpells }
+    if reward.kind == .spell {
+        var focusApplied = false
+        if let primarySpell, let primary = matches.first(where: { $0.name.map(nameKey) == nameKey(primarySpell) }) {
+            guard let rank = primary.isNewSpell ? 1 : primary.rank, rank > 0 else {
+                return .wait("Could not verify the primary spell rank.")
+            }
+            if rank <= 5 {
+                guard let grade = primary.rarity, matches.allSatisfy({ $0.rarity != nil }) else {
+                    return .wait("Could not compare the primary spell rarity.")
+                }
+                if !matches.contains(where: { ($0.rarity?.rawValue ?? 0) >= grade.rawValue + 2 }) {
+                    matches = [primary]
+                }
+                // Otherwise the normal highest-rarity comparison selects the override.
+                focusApplied = true
+            }
+        }
+        if !focusApplied && preferNewSpells {
+            let newSpells = matches.filter(\.isNewSpell)
+            if !newSpells.isEmpty { matches = newSpells }
+        }
+    }
+    // Exclude protected swaps before ranking. A blocked favorite must never trigger a reroll.
+    if reward.kind == .item {
+        let eligible = matches.filter { card in
+            guard let replaces = card.replaces, let name = card.name else { return true }
+            if card.isAmulet && !card.canReplaceAmulet { return false }
+            let worn = nameKey(replaces)
+            guard preferred.contains(worn) else { return true }
+            guard let candidate = priority.firstIndex(of: nameKey(name)),
+                  let existing = priority.firstIndex(of: worn) else { return false }
+            return candidate < existing
+        }
+        guard !eligible.isEmpty else {
+            if matches.contains(where: { $0.isAmulet && $0.replaces != nil && !$0.canReplaceAmulet }) {
+                return .wait("No safe favorite. The replacement amulet has a lower or unverified rank. Choose in the game.")
+            }
+            return .wait("All matching items would replace preferred gear. Choose in the game.")
+        }
+        matches = eligible
     }
     // Treasure 4: when enabled, favorites filling empty slots take precedence over other favorites.
     if reward.kind == .item && preferNewItems {
-        let newItems = matches.filter(\.fillsEmptySlot)
-        if !newItems.isEmpty { matches = newItems }
+        // Unknown cards can only lose to a verified empty-slot pick if they lose
+        // even when counted as new. Never select an unknown card (Treasure 7).
+        if matches.contains(where: \.fillsEmptySlot) {
+            matches = matches.filter { $0.fillsEmptySlot || $0.replacementUnclear }
+        } else if matches.contains(where: \.replacementUnclear) {
+            return .wait("Could not verify which favorite items fill an empty slot.")
+        }
     }
-    guard matches.allSatisfy({ $0.rarity != nil }),
-          let best = matches.compactMap(\.rarity).max(by: { $0.rawValue < $1.rawValue }) else {
+    guard matches.allSatisfy({ $0.rarity != nil }) else {
         return .wait("A preferred card’s rarity is unreadable. Choose in the game.")
     }
-    var finalists = matches.filter { $0.rarity == best }
+    // Keep the amulet upgrade as a fallback when no other favorite meets the threshold.
+    if reward.kind == .item, let minimum = preferOverAmuletUpgrade,
+       let amulet = matches.first(where: \.upgradesWornLegendaryAmulet) {
+        let alternatives = matches.filter { card in
+            guard !card.isAmulet, let rarity = card.rarity else { return false }
+            return rarity.rawValue >= minimum.rawValue
+        }
+        if !alternatives.isEmpty {
+            if askBeforeAmuletUpgrade {
+                let slots = alternatives.map { String($0.id) }.joined(separator: " or ")
+                return .wait("Choose in the game between the Legendary amulet upgrade (card \(amulet.id)) and your preferred gear (card \(slots)).")
+            }
+            matches = alternatives
+        } else {
+            // Keep the configured minimum even when a listed Epic outranks the amulet.
+            matches = matches.filter { $0.isAmulet }
+        }
+    }
+    guard let best = matches.compactMap(\.rarity).max(by: { $0.rawValue < $1.rawValue }) else {
+        return .wait("A preferred card’s rarity is unreadable. Choose in the game.")
+    }
+    // Compute the window once across eligible items. Pairwise comparisons
+    // can otherwise produce different winners when the hand is reordered.
+    let floor = best.rawValue - (priority.isEmpty ? 0 : 1)
+    var finalists = matches.filter { ($0.rarity?.rawValue ?? -1) >= floor }
     if finalists.count > 1 && !priority.isEmpty {
         let offered = Set(finalists.compactMap { $0.name.map(nameKey) })
-        if let first = priority.first(where: offered.contains) {
+        // An unlisted worn Legendary upgrade is governed by the amulet
+        // settings above. Do not let a lower-tier ring bypass those rules.
+        if !offered.isSubset(of: Set(priority)) {
+            finalists = finalists.filter { $0.rarity == best }
+        }
+        if let first = priority.first(where: { key in finalists.contains { $0.name.map(nameKey) == key } }) {
             finalists = finalists.filter { $0.name.map(nameKey) == first }
         }
     }
@@ -143,20 +254,9 @@ func decide(
         }
         finalists = finalists.filter { $0.rank == rank }
     }
-    let winner = chooseTie(finalists)
-    // Treasure 7: pause for unclear replacements or replacing the same/higher favorite; do not try the next candidate.
-    if reward.kind == .item {
-        if winner.replacementUnclear {
-            return .wait("Could not verify which worn item would be replaced.")
-        }
-        if let replaces = winner.replaces {
-            let worn = nameKey(replaces)
-            let winnerKey = winner.name.map(nameKey)
-            let favoritesAboveWinner = priority.prefix { $0 != winnerKey }
-            if priority.isEmpty ? preferred.contains(worn) : favoritesAboveWinner.contains(worn) || worn == winnerKey {
-                return .wait("Pick \(winner.id) would replace preferred gear · \(replaces). Choose in the game.")
-            }
-        }
+    let winner = finalists.first { $0.id == retrySlot } ?? chooseTie(finalists)
+    if reward.kind == .item && winner.replacementUnclear {
+        return .wait("Could not verify which worn item would be replaced.")
     }
     return .choose(winner)
 }
@@ -182,7 +282,7 @@ struct CatalogEntry: Codable, Identifiable {
 }
 
 enum MovementMode: String, CaseIterable, Codable, Identifiable {
-    case standing = "Standing", forward = "Forward", circle = "Circle"
+    case standing = "Standing", forward = "Forward", circle = "Circle", adaptive = "Adaptive"
     var id: Self { self }
 }
 
@@ -201,22 +301,100 @@ enum ItemSlot: String, CaseIterable, Codable {
     }
 }
 
+enum PreferenceSet: Int, CaseIterable, Codable, Identifiable {
+    case one = 1, two, three
+
+    var id: Self { self }
+}
+
+struct PreferenceSets<Choices: Codable>: Codable {
+    var active: PreferenceSet = .one
+    var choices: [PreferenceSet: Choices] = [:]
+
+    var current: Choices? {
+        get { choices[active] }
+        set { choices[active] = newValue }
+    }
+}
+
 struct Library: Codable {
     var spells: [CatalogEntry] = []
     var items: [CatalogEntry] = []
-    var favorites: [String: Set<String>] = [:]
-    private(set) var rankedItems: [String: [String]] = [:]
+    var primaryIDs: [String: [PreferenceSet: String]] = [:]
+    var primaryID: String? {
+        get {
+            guard let id = primaryIDs[hero.rawValue]?[activeSkillSet],
+                  selectedSpells(for: hero).contains(id) else { return nil }
+            return id
+        }
+        set { primaryIDs[hero.rawValue, default: [:]][activeSkillSet] = newValue }
+    }
+
+    var primaryName: String? {
+        guard let id = primaryID else { return nil }
+        return spells.first { $0.group == hero.rawValue && $0.id == id }?.name
+    }
+
+    var skillSets: [String: PreferenceSets<Set<String>>] = [:]
+    var itemSets: [String: PreferenceSets<[String]>] = [:]
     var hero: HeroClass = .mage
     var mode: MovementMode = .standing
 
+    func historyItem(named name: String) -> CatalogEntry? {
+        // The game appends the affected spell to class amulets, e.g. "Charm: Redemption".
+        let key = nameKey(name)
+        let base = name.split(separator: ":", maxSplits: 1).first.map { nameKey(String($0)) }
+        return items.first { entry in
+            guard let title = entry.itemName else { return false }
+            if entry.group == hero.rawValue { return nameKey(title) == key || nameKey(title) == base }
+            return ["Rings", "Trinkets", "Amulets"].contains(entry.group) && nameKey(title) == key
+        }
+    }
+
+    var activeSkillSet: PreferenceSet {
+        get { skillSets[hero.rawValue]?.active ?? .one }
+        set { skillSets[hero.rawValue, default: PreferenceSets()].active = newValue }
+    }
+
+    var activeItemSet: PreferenceSet {
+        get { itemSets[hero.rawValue]?.active ?? .one }
+        set { itemSets[hero.rawValue, default: PreferenceSets()].active = newValue }
+    }
+
+    func selectedSpells(for hero: HeroClass) -> Set<String> {
+        skillSets[hero.rawValue]?.current ?? []
+    }
+
+    mutating func setSpells(_ selected: Set<String>, for hero: HeroClass) {
+        let key = hero.rawValue
+        let set = skillSets[key]?.active ?? .one
+        if let id = primaryIDs[key]?[set], !selected.contains(id) { primaryIDs[key]?[set] = nil }
+        skillSets[key, default: PreferenceSets()].current = selected
+    }
+
+    mutating func reconcileSpells(in refreshedGroups: Set<String>) {
+        for group in refreshedGroups {
+            guard var sets = skillSets[group] else { continue }
+            let ids = Set(spells.filter { $0.group == group }.map(\.id))
+            sets.choices = sets.choices.mapValues { $0.intersection(ids) }
+            skillSets[group] = sets
+            primaryIDs[group] = primaryIDs[group]?.filter { ids.contains($0.value) }
+        }
+    }
+
+    mutating func clearScannedData() {
+        spells.removeAll()
+        items.removeAll()
+    }
+
     func spellNames(for hero: HeroClass) -> Set<String> {
-        let selected = favorites[hero.rawValue] ?? []
-        return Set(spells.filter { selected.contains($0.id) }.compactMap { $0.name.map(nameKey) })
+        let selected = selectedSpells(for: hero)
+        return Set(spells.filter { $0.group == hero.rawValue && selected.contains($0.id) }.compactMap { $0.name.map(nameKey) })
     }
 
     func favoriteItems(for hero: HeroClass) -> [CatalogEntry] {
         let available = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return (rankedItems[hero.rawValue] ?? []).compactMap { id in
+        return (itemSets[hero.rawValue]?.current ?? []).compactMap { id in
             guard let entry = available[id], canFavorite(entry, for: hero) else { return nil }
             return entry
         }
@@ -239,41 +417,56 @@ struct Library: Codable {
 
     mutating func toggleItem(_ entry: CatalogEntry, for hero: HeroClass) {
         guard canFavorite(entry, for: hero) else { return }
-        if let index = rankedItems[hero.rawValue]?.firstIndex(of: entry.id) {
-            rankedItems[hero.rawValue]?.remove(at: index)
+        var order = itemSets[hero.rawValue]?.current ?? []
+        if let index = order.firstIndex(of: entry.id) {
+            order.remove(at: index)
         } else {
-            rankedItems[hero.rawValue, default: []].append(entry.id)
+            order.append(entry.id)
         }
+        itemSets[hero.rawValue, default: PreferenceSets()].current = order
     }
 
     mutating func swapItemPriority(_ id: String, with neighbor: String, for hero: HeroClass) {
-        guard let index = rankedItems[hero.rawValue]?.firstIndex(of: id),
-              let other = rankedItems[hero.rawValue]?.firstIndex(of: neighbor) else { return }
-        rankedItems[hero.rawValue]?.swapAt(index, other)
+        guard var order = itemSets[hero.rawValue]?.current,
+              let index = order.firstIndex(of: id),
+              let other = order.firstIndex(of: neighbor) else { return }
+        order.swapAt(index, other)
+        itemSets[hero.rawValue]?.current = order
     }
 }
 
 extension Library {
     init(from decoder: Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
+        primaryIDs = try data.decodeIfPresent([String: [PreferenceSet: String]].self, forKey: .primaryIDs) ?? [:]
         spells = try data.decode([CatalogEntry].self, forKey: .spells)
         items = try data.decode([CatalogEntry].self, forKey: .items)
-        favorites = try data.decode([String: Set<String>].self, forKey: .favorites)
         hero = try data.decode(HeroClass.self, forKey: .hero)
         mode = try data.decode(MovementMode.self, forKey: .mode)
-        if let saved = try data.decodeIfPresent([String: [String]].self, forKey: .rankedItems) {
-            rankedItems = saved
+        enum LegacyKey: String, CodingKey { case favorites, rankedItems, itemLoadouts, preferredItems }
+        let legacy = try decoder.container(keyedBy: LegacyKey.self)
+        if let saved = try data.decodeIfPresent([String: PreferenceSets<Set<String>>].self, forKey: .skillSets) {
+            skillSets = saved
         } else {
-            enum LegacyKey: String, CodingKey { case itemLoadouts, preferredItems }
-            let legacy = try decoder.container(keyedBy: LegacyKey.self)
-            if let slots = try legacy.decodeIfPresent([String: [ItemSlot: String]].self, forKey: .itemLoadouts) {
-                rankedItems = slots.mapValues { loadout in ItemSlot.allCases.compactMap { loadout[$0] } }
+            let favorites = try legacy.decodeIfPresent([String: Set<String>].self, forKey: .favorites) ?? [:]
+            skillSets = favorites.mapValues { PreferenceSets(choices: [.one: $0]) }
+        }
+
+        if let saved = try data.decodeIfPresent([String: PreferenceSets<[String]>].self, forKey: .itemSets) {
+            itemSets = saved
+        } else {
+            let ranked: [String: [String]]
+            if let saved = try legacy.decodeIfPresent([String: [String]].self, forKey: .rankedItems) {
+                ranked = saved
+            } else if let slots = try legacy.decodeIfPresent([String: [ItemSlot: String]].self, forKey: .itemLoadouts) {
+                ranked = slots.mapValues { loadout in ItemSlot.allCases.compactMap { loadout[$0] } }
             } else {
                 let selected = try legacy.decodeIfPresent(Set<String>.self, forKey: .preferredItems) ?? []
-                for hero in HeroClass.allCases {
-                    rankedItems[hero.rawValue] = items.filter { selected.contains($0.id) && canFavorite($0, for: hero) }.map(\.id)
-                }
+                ranked = Dictionary(uniqueKeysWithValues: HeroClass.allCases.map { hero in
+                    (hero.rawValue, items.filter { selected.contains($0.id) && canFavorite($0, for: hero) }.map(\.id))
+                })
             }
+            itemSets = ranked.mapValues { PreferenceSets(choices: [.one: $0]) }
         }
     }
 }

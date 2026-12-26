@@ -34,12 +34,21 @@ struct GameFrame {
                                       bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
               let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return 0 }
         context.draw(strip, in: CGRect(x: 0, y: 0, width: 1, height: height))
+        // A vertical spell effect inside the game can cross the center column.
+        // A light title bar must also span most of the window at the same height.
         var whiteRun = 0
         for y in 0..<height {
             if pixels[y] >= 236 {
                 whiteRun += 1
             } else {
-                if whiteRun >= max(4, image.height / 160), pixels[y] < 175 { return y }
+                if whiteRun >= max(4, image.height / 160), pixels[y] < 175,
+                   let row = image.cropping(to: CGRect(x: 0, y: y - whiteRun / 2, width: image.width, height: 1)),
+                   let sample = CGContext(data: nil, width: 9, height: 1, bitsPerComponent: 8, bytesPerRow: 9,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+                   let values = sample.data?.assumingMemoryBound(to: UInt8.self) {
+                    sample.draw(row, in: CGRect(x: 0, y: 0, width: 9, height: 1))
+                    if (0..<9).filter({ values[$0] > 215 }).count >= 6 { return y }
+                }
                 whiteRun = 0
             }
         }
@@ -81,22 +90,11 @@ struct GameFrame {
 
     func lines(_ rect: CGRect, fast: Bool = false, singleLine: Bool = false, highContrast: Bool = false) throws -> [TextLine] {
         guard var crop = crop(rect) else { return [] }
-        if highContrast {
-            guard let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
-                                          bytesPerRow: crop.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
-                  let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else {
-                throw CompanionError.message("Could not enhance the game image for recognition.")
-            }
-            context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
-            // Dark text on a light background gives OCR another view of the outlined HUD text.
-            for index in 0..<(context.bytesPerRow * context.height) {
-                pixels[index] = UInt8(clamping: 382 - 2 * Int(pixels[index]))
-            }
-            guard let image = context.makeImage() else {
-                throw CompanionError.message("Could not enhance the game image for recognition.")
-            }
-            crop = image
-        }
+        if highContrast { crop = try Self.enhanced(crop) }
+        return try Self.lines(in: crop, rect: rect, fast: fast, singleLine: singleLine)
+    }
+
+    static func lines(in crop: CGImage, rect: CGRect, fast: Bool = false, singleLine: Bool = false) throws -> [TextLine] {
         if let executable = Self.tesseract {
             return try Self.readWithTesseract(crop, rect: rect, executable: executable, singleLine: singleLine)
         }
@@ -112,6 +110,23 @@ struct GameFrame {
                 y: rect.minY + (1 - result.boundingBox.midY) * rect.height
             ))
         }.sorted { $0.center.y < $1.center.y }
+    }
+
+    static func enhanced(_ crop: CGImage) throws -> CGImage {
+        guard let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
+                                      bytesPerRow: crop.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else {
+            throw CompanionError.message("Could not enhance the game image for recognition.")
+        }
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        // Dark text on a light background gives OCR another view of the outlined HUD text.
+        for index in 0..<(context.bytesPerRow * context.height) {
+            pixels[index] = UInt8(clamping: 382 - 2 * Int(pixels[index]))
+        }
+        guard let image = context.makeImage() else {
+            throw CompanionError.message("Could not enhance the game image for recognition.")
+        }
+        return image
     }
 
     private static let tesseract = ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"]
@@ -164,69 +179,228 @@ func png(_ image: CGImage?) -> Data? {
 }
 
 enum GameScreen {
-    case reward(RewardKind, String), gameplay, unknown(String)
+    case reward(RewardKind, String), gameplay, menu, obscured(String), unknown(String)
+}
+
+struct AmuletDialog {
+    static let cancelButton = CGRect(x: 1295, y: 1606, width: 370, height: 100)
+    static let confirmButton = CGRect(x: 1702, y: 1606, width: 370, height: 100)
+    let worn: String
+    let replacement: String
+
+    func matches(_ offer: Offer) -> Bool {
+        func matchesCard(_ text: String, _ name: String?, _ rank: Int?) -> Bool {
+            guard let name, let rank, !nameKey(name).isEmpty else { return false }
+            let label = nameKey(text)
+            return (rank == 1 && label == nameKey(name)) || label == nameKey(name) + "rank\(rank)"
+        }
+        return offer.canReplaceAmulet && matchesCard(worn, offer.replaces, offer.replacesRank)
+            && matchesCard(replacement, offer.name, offer.rank)
+    }
 }
 
 enum Recognition {
     static let cardCenters = [958.0, 1680.0, 2402.0]
+
+    static func treasureSlot(at point: CGPoint) -> Int? {
+        guard (673...1715).contains(point.y) else { return nil }
+        return cardCenters.firstIndex { abs(point.x - $0) <= 316 }.map { $0 + 1 }
+    }
+    static let rewardHeading = CGRect(x: 1140, y: 342, width: 1065, height: 360)
+
+    static func amuletDialog(_ frame: GameFrame) throws -> AmuletDialog? {
+        func text(_ region: CGRect) throws -> String {
+            try frame.lines(region).map(\.text).joined(separator: " ")
+        }
+        let cancel = try text(AmuletDialog.cancelButton)
+        guard nameKey(cancel).contains("cancel"),
+              nameKey(try text(AmuletDialog.confirmButton)).contains("confirm") else {
+            return nil
+        }
+        // Keep the icon borders above the name out of OCR and include both title lines.
+        let worn = try text(CGRect(x: 1010, y: 1165, width: 610, height: 131))
+        let replacement = try text(CGRect(x: 1750, y: 1165, width: 610, height: 131))
+        return AmuletDialog(worn: worn, replacement: replacement)
+    }
+    static let hudRegions = [CGRect(x: 1460, y: 137, width: 460, height: 149),
+                             CGRect(x: 2500, y: 141, width: 490, height: 76)]
+    // The portrait is anchored to the left and scales with the content height.
+    // Convert its X coordinates back into the width-relative GameFrame system.
+    static func healthRegion(in frame: GameFrame) -> CGRect {
+        let scaleX = CGFloat(frame.image.width) / GameFrame.scale.width
+        let scaleY = CGFloat(frame.image.height - frame.top) / GameFrame.scale.height
+        let ratio = scaleY / scaleX
+        return CGRect(x: 198 * ratio, y: 234, width: 250 * ratio, height: 5)
+    }
+    static let characterHeading = CGRect(x: 125, y: 1150, width: 890, height: 158)
     static let minimap = CGRect(x: 3045, y: 207, width: 262, height: 262)
     private static let rarityBand = 965.0...1165.0
 
     static func playerHealthPercent(_ frame: GameFrame) -> Int? {
         // Sample one column per percentage point across the player portrait's health bar.
-        guard let strip = frame.crop(CGRect(x: 198, y: 234, width: 250, height: 5)),
-              let context = CGContext(data: nil, width: 100, height: 1, bitsPerComponent: 8,
+        guard let strip = frame.crop(healthRegion(in: frame)) else { return nil }
+        return healthPercent(in: strip)
+    }
+
+    static func healthPercent(in strip: CGImage) -> Int? {
+        guard let context = CGContext(data: nil, width: 100, height: 5, bitsPerComponent: 8,
                                       bytesPerRow: 400, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
               let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
         context.interpolationQuality = .none
-        context.draw(strip, in: CGRect(x: 0, y: 0, width: 100, height: 1))
-        var filled = 0
+        context.draw(strip, in: CGRect(x: 0, y: 0, width: 100, height: 5))
+        // The white Health label and its black outline can cover the bar.
+        // Sample five rows so strokes that cover only part of a column leave
+        // evidence of the underlying fill.
+        enum Sample { case green, text, gray, dark }
+        var samples: [Sample] = []
         for column in 0..<100 {
-            let pixel = pixels.advanced(by: column * 4)
-            let (red, green, blue) = (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
-            if green >= 45 && green - red >= 25 && green - blue >= 25 {
-                // At smaller window sizes the dark left bevel covers the first few samples.
-                guard filled == column || (filled == 0 && column < 3) else { return nil }
-                filled = column + 1
-            } else if max(red, green, blue) > 95 {
-                return nil
+            var greens = 0
+            var background = Sample.dark
+            for row in 0..<5 {
+                let pixel = pixels.advanced(by: row * 400 + column * 4)
+                let (r, g, b) = (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+                if g >= 32 && g - max(r, b) >= 25 {
+                    greens += 1
+                } else if max(r, g, b) > 135 {
+                    guard max(r, g, b) - min(r, g, b) <= 30 else { return nil }
+                    background = .text
+                } else if background == .dark, min(r, g, b) >= 80, max(r, g, b) - min(r, g, b) <= 8 {
+                    background = .gray
+                }
+            }
+            samples.append(greens >= 2 ? .green : background)
+        }
+        // Allow the left bevel. Never credit hidden columns beyond visible fill.
+        guard let first = samples.firstIndex(of: .green), first < 3,
+              let last = samples.lastIndex(of: .green) else { return nil }
+        let fill = samples[first...last]
+        let strokes = samples.split { $0 != .text }
+        if strokes.isEmpty {
+            guard fill.allSatisfy({ $0 == .green }) else { return nil }
+        } else {
+            // Require separated lettering inside the bar to reject flashes.
+            guard strokes.count >= 4, strokes.allSatisfy({
+                $0.startIndex >= 4 && $0.endIndex <= 96 && $0.count <= 12
+            }) else { return nil }
+            // Outlined letters can hide seven columns. Thin strokes can
+            // appear gray after downsampling, including at the gap edges.
+            for gap in fill.split(whereSeparator: { $0 == .green || $0 == .text }) {
+                let nearby = max(0, gap.startIndex - 2)..<min(samples.count, gap.endIndex + 2)
+                guard gap.count <= 7, samples[nearby].contains(where: { $0 == .text || $0 == .gray })
+                else { return nil }
             }
         }
-        return filled > 0 ? filled : nil
+        return last + 1
     }
 
     static func screen(_ frame: GameFrame) throws -> GameScreen {
-        let header = try frame.lines(CGRect(x: 1140, y: 342, width: 1065, height: 315))
-            .map(\.text).joined(separator: " ")
-        let key = nameKey(header)
+        try screenWithDiagnostics(frame).screen
+    }
+
+    static func screenWithDiagnostics(_ frame: GameFrame, countdown: (Int) -> Void = { _ in }) throws -> (screen: GameScreen, retried: Bool) {
+        let lines = try frame.lines(rewardHeading).map { nameKey($0.text) }
+        let key = lines.joined()
         if key.contains("chooseaspell") || key.contains("levelup") {
             let badge = try frame.lines(CGRect(x: 1525, y: 245, width: 310, height: 177))
             let level = badge.map { nameKey($0.text) }.first { $0.wholeMatch(of: /level\d+/) != nil } ?? "Level Up"
-            return .reward(.spell, level)
+            return (.reward(.spell, level), false)
         }
         if key.contains("itshoard") || key.contains("lairyieldsjewelry") {
-            return .reward(.item, "Guardian hoard")
+            return (.reward(.item, "Guardian hoard"), false)
         }
-        if key.contains("choosearing") || key.contains("chooseanamulet") || key.contains("treasure") {
-            return .reward(.item, key.contains("battleground") ? "Battleground cache" : "Treasure")
+        // Guardian notifications during gameplay also say "its lair yields treasure".
+        if key.contains("choosearing") || key.contains("chooseanamulet") || lines.contains("treasure") ||
+            key.contains("aringatrinketoranamulet") {
+            return (.reward(.item, key.contains("battleground") ? "Battleground cache" : "Treasure"), false)
         }
-        let result = try gameplay(frame, highContrast: false)
-        if case .unknown = result, let retry = try? gameplay(frame, highContrast: true) {
-            if case .gameplay = retry { return retry }
+        if let timer = frame.crop(hudRegions[0]), let score = frame.crop(hudRegions[1]),
+           let screen = try coloredHUD(timer: timer, score: score, countdown: countdown) {
+            return (screen, false)
         }
-        return result
+        let result = try gameplay(frame, highContrast: false, countdown: countdown)
+        if case .unknown = result {
+            if let retry = try? gameplay(frame, highContrast: true, countdown: countdown), case .gameplay = retry { return (retry, true) }
+            return (result, true)
+        }
+        return (result, false)
     }
 
-    static func gameplay(_ frame: GameFrame, highContrast: Bool) throws -> GameScreen {
+    // Isolate the game's gold digits and beige labels from terrain, shadows and spell effects.
+    // Fall back to the ordinary OCR passes when the palette or layout is different.
+    private static func hudText(_ image: CGImage, in rect: CGRect) throws -> (lines: [TextLine], dim: Bool) {
+        let width = image.width, height = image.height
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return ([], false) }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var ink = 0
+        var peak = 0
+        var brightCountdownPixels = 0
+        // A level badge can cover the countdown and a damage meter can overlap Kills.
+        // Check the elapsed clock and the right side of the score for dimming.
+        let timer = rect == hudRegions[0]
+        let count = width * height
+        for index in 0..<count {
+            let p = pixels.advanced(by: index * 4)
+            let r = Int(p[0]), g = Int(p[1]), b = Int(p[2])
+            if timer ? index < count / 2 : index % width >= width / 3 {
+                peak = max(peak, r, g, b)
+            } else if timer, max(r, g, b) >= 120 {
+                brightCountdownPixels += 1
+            }
+            // Include the sRGB text cores (#f1d37a, #b6aa86) as well as the older palette.
+            let gold = abs(r - 244) < 15 && abs(g - 210) < 14 && abs(b - 115) < 17
+            // Thin countdown strokes blend into green scenery at the edges.
+            let beige = abs(r - 182) <= 16 && abs(g - 170) <= 12 && abs(b - 134) <= 16 && g - b >= 22
+            if gold || beige { ink += 1 }
+            let value: UInt8 = gold || beige ? 0 : 255
+            p[0] = value
+            p[1] = value
+            p[2] = value
+        }
+        guard ink > count / 500, let mask = context.makeImage() else {
+            // A bright countdown in another palette still needs ordinary OCR.
+            return ([], peak < 120 && brightCountdownPixels < count / 1000)
+        }
+        return (try GameFrame.lines(in: mask, rect: rect), peak < 120)
+    }
+
+    static func coloredHUD(timer: CGImage, score: CGImage, countdown: (Int) -> Void = { _ in }) throws -> GameScreen? {
+        let center = try hudText(timer, in: hudRegions[0])
+        let text = nameKey(center.lines.map(\.text).joined())
+        if text.contains("collection") && text.contains("droptables") { return .menu }
+        let elapsed = center.lines.filter { $0.center.y < 215 }.map(\.text)
+        if let seconds = center.lines.filter({ $0.center.y >= 210 }).compactMap({ bossSeconds($0.text) }).first {
+            countdown(seconds)
+            return .gameplay
+        }
+        if center.lines.contains(where: { $0.center.y >= 210 && hasBossCountdown($0.text, elapsed: elapsed) }) {
+            return .gameplay
+        }
+        let counters = try hudText(score, in: hudRegions[1])
+        let labels = counters.lines.sorted { $0.center.x < $1.center.x }.map(\.text).joined(separator: " ")
+        if nameKey(labels).contains("checkforupdates") { return .menu }
+        if counters.dim && center.dim {
+            return .obscured("The gameplay HUD is dimmed.")
+        }
+        if hasElapsedTime(elapsed), hasGameplayScore(labels) { return .gameplay }
+        return nil
+    }
+
+    static func gameplay(_ frame: GameFrame, highContrast: Bool, countdown onTimer: (Int) -> Void = { _ in }) throws -> GameScreen {
         let play = try frame.lines(CGRect(x: 1510, y: 137, width: 342, height: 143), highContrast: highContrast)
         let bossLines = play.filter { $0.center.y >= 210 }.map(\.text)
-        if bossLines.contains(where: hasBossCountdown) { return .gameplay }
-        let bossLabelVisible = bossLines.contains { $0.firstMatch(of: /(?i)\b[bd]oss\s*in\b/) != nil }
         let elapsedLines = play.filter { $0.center.y < 215 }.map(\.text)
+        if let seconds = bossLines.compactMap(bossSeconds).first { onTimer(seconds); return .gameplay }
+        if bossLines.contains(where: { hasBossCountdown($0, elapsed: elapsedLines) }) { return .gameplay }
+        let bossLabelVisible = bossLines.contains { $0.firstMatch(of: /(?i)\b(?:next\s*)?[bd]oss\s*in\b/) != nil }
         if !hasElapsedTime(elapsedLines, bossLabelVisible: bossLabelVisible) {
             if !play.isEmpty {
                 let countdown = try frame.lines(CGRect(x: 1460, y: 210, width: 440, height: 76), singleLine: true, highContrast: highContrast)
+                if let seconds = countdown.compactMap({ bossSeconds($0.text) }).first { onTimer(seconds); return .gameplay }
                 if countdown.contains(where: { hasBossCountdown($0.text) }) { return .gameplay }
             }
             let timer = try frame.lines(CGRect(x: 1510, y: 137, width: 342, height: 78), singleLine: true, highContrast: highContrast).map(\.text)
@@ -236,16 +410,33 @@ enum Recognition {
             }
         }
 
-        let scoreRegion = CGRect(x: 2500, y: 141, width: 490, height: 76)
-        let score = try frame.lines(scoreRegion, singleLine: true, highContrast: highContrast).map(\.text).joined(separator: " ")
+        // The damage meter can cover Kills and add a second row of unrelated text.
+        // Read Gold and Cache alone first, then retry with all three counters.
+        let scoreRegion = hudRegions[1]
+        let goldAndCache = CGRect(x: 2628, y: 141, width: 362, height: 76)
+        let score = try frame.lines(goldAndCache, singleLine: true, highContrast: highContrast).map(\.text).joined(separator: " ")
         if hasGameplayScore(score) { return .gameplay }
         let retry = try frame.lines(scoreRegion, highContrast: highContrast).map(\.text).joined(separator: " ")
         if hasGameplayScore(retry) { return .gameplay }
         return .unknown("Timer visible, but boss countdown and score unreadable. Score: \(retry.nonempty ?? score.nonempty ?? "(empty)")")
     }
 
-    static func hasBossCountdown(_ text: String) -> Bool {
-        text.firstMatch(of: /(?i)\b[bd]oss\s*in\s*\d{1,2}\s*:\s*[0-5]\d\b/) != nil
+    // Cropped digits can identify gameplay but must never authorize a new hunt.
+    static func bossSeconds(_ text: String) -> Int? {
+        guard let match = text.firstMatch(of: /(?i)\b(?:next\s*)?[bd]oss[,.]?\s*in[,.]?\s*(\d{1,2})\s*:\s*([0-5]\d)\b/),
+              let minutes = Int(match.1), let seconds = Int(match.2) else { return nil }
+        return minutes * 60 + seconds
+    }
+
+    static func hasBossCountdown(_ text: String, elapsed: [String] = []) -> Bool {
+        if bossSeconds(text) != nil {
+            return true
+        }
+        // A cropped final digit needs a second, complete clock above the countdown.
+        guard text.firstMatch(of: /(?i)\bnext\s*boss[,.]?\s*in[,.]?\s*\d{1,2}\s*:\s*[0-5]\b/) != nil else {
+            return false
+        }
+        return hasElapsedTime(elapsed.map { $0.replacingOccurrences(of: "O", with: "0") })
     }
 
     static func hasElapsedTime(_ lines: [String], bossLabelVisible: Bool = false) -> Bool {
@@ -262,14 +453,19 @@ enum Recognition {
             .replacingOccurrences(of: "goldocache", with: "gold0cache")
         // Two readable counters corroborate the timer, even if one counter was misread.
         return score.firstMatch(of: /(?:kills|kilis|ills)\d+gold(?:\d+|[a-z]{0,3}cache\d+)/) != nil ||
-            score.firstMatch(of: /gold\d+cache\d+/) != nil
+            score.firstMatch(of: /gold\d+ca[ct]he\d+/) != nil ||
+            score.firstMatch(of: /(?:kills|kilis)\d+[a-z]{0,12}cache\d+/) != nil
     }
 
     static func character(_ frame: GameFrame) throws -> HeroClass? {
+        try characterWithDiagnostics(frame).hero
+    }
+
+    static func characterWithDiagnostics(_ frame: GameFrame) throws -> (visible: Bool, hero: HeroClass?) {
         let pool = try frame.lines(CGRect(x: 110, y: 1330, width: 945, height: 300))
-        guard pool.contains(where: { nameKey($0.text).contains("spellpool") }) else { return nil }
-        let heading = try frame.lines(CGRect(x: 125, y: 1150, width: 890, height: 158))
-        return HeroClass.allCases.first { hero in heading.contains { nameKey($0.text) == nameKey(hero.rawValue) } }
+        guard pool.contains(where: { nameKey($0.text).contains("spellpool") }) else { return (false, nil) }
+        let heading = try frame.lines(characterHeading)
+        return (true, HeroClass.allCases.first { hero in heading.contains { nameKey($0.text) == nameKey(hero.rawValue) } })
     }
 
     static func spellTooltip(_ frame: GameFrame, at icon: CGPoint) throws -> [String] {
@@ -364,7 +560,21 @@ enum Recognition {
         if offer.name == nil, let retryLines = try? read(region, false, true) {
             let retry = card(retryLines, id: id, kind: kind)
             if retry.name != nil, offer.rarity == nil || offer.rarity == retry.rarity {
+                lines = retryLines
                 offer = retry
+            }
+        }
+        // A long description stretches all three cards below the normal crop.
+        // Read the bottom line alone, without the Banish control on shorter cards.
+        if kind == .item, offer.name != nil, offer.replacementUnclear,
+           !nameKey(offer.lines.suffix(3).joined()).contains("replaces") {
+            let bottom = CGRect(x: center - 294, y: 1681, width: 588, height: 68)
+            let extra = try read(bottom, true, false)
+            let footer = nameKey(extra.map(\.text).joined())
+            if footer.contains("upgradesaringyouwear") || footer.contains("upgradesatrinketyouwear") ||
+                footer.contains("empowersyouramulet") || footer.contains("takesaringslot") ||
+                footer.contains("takesatrinketslot") || footer.contains("takestheamuletslot") {
+                offer = card(lines + extra, id: id, kind: kind)
             }
         }
         if offer.rank == nil, offer.name != nil {
@@ -423,10 +633,10 @@ enum Recognition {
                     offer.replacementUnclear = true
                 }
                 if offer.rank == nil { offer.rank = 1 }
-            } else if footer.contains("takesa") && footer.contains("slot") {
+            } else if (footer.contains("takesa") && footer.contains("slot")) || footer.contains("takestheamuletslot") {
                 offer.rank = offer.rank ?? 1
                 offer.fillsEmptySlot = true
-            } else if !footer.contains("upgrades") {
+            } else if !footer.contains("upgrades") && !footer.contains("empowersyouramulet") {
                 offer.replacementUnclear = true
             }
         }

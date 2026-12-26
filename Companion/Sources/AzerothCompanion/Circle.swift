@@ -67,7 +67,7 @@ enum ObstacleRecovery: String, CaseIterable, Identifiable {
 
 // Circle movement holds W and steers with A/D.
 enum CircleKey: UInt16 {
-    case turnLeft = 0, turnRight = 2, forward = 13
+    case turnLeft = 0, turnRight = 2, forward = 13, jump = 49
 }
 
 struct Circle {
@@ -85,8 +85,15 @@ struct Circle {
     private var previous: MapImage?
     private var windowStart: ContinuousClock.Instant?
     private var displacement: SIMD2<Double> = .zero
+    private var comparisons = 0
     private var missedReading = false
     private(set) var checkingEscape = false
+    private(set) var measurementFailed = false
+    private(set) var measurement: [String: LogValue] = [:]
+    private(set) var stallDetected = false
+    private(set) var escapeFailed = false
+    private var stalled = false
+    private var reportedFailure = false
 
     init(normalSteering: Steering = .circle, recovery: ObstacleRecovery = .untilClear) {
         self.normalSteering = normalSteering
@@ -94,13 +101,17 @@ struct Circle {
     }
 
     mutating func steer(on current: MapImage?, at time: ContinuousClock.Instant) -> Steering {
-        guard recovery != .off else { return normalSteering }
+        measurementFailed = false
+        measurement = [:]
+        stallDetected = false
+        escapeFailed = false
         let continuing: Steering = checkingEscape && recovery == .untilClear ? .forward : normalSteering
         guard let previous, let windowStart else {
             resetMeasurement(to: current, at: time)
             return continuing
         }
         guard let current, let shift = current.motion(from: previous) else {
+            measurementFailed = true
             if missedReading {
                 resetMeasurement(to: current, at: time)
             } else {
@@ -112,21 +123,40 @@ struct Circle {
         self.previous = current
         missedReading = false
         displacement += shift
+        comparisons += 1
+        let elapsed = windowStart.duration(to: time)
+        measurement = ["displacementX": .number(displacement.x), "displacementY": .number(displacement.y),
+                       "windowMs": .number(elapsedMilliseconds(elapsed)),
+                       "comparisons": .integer(comparisons)]
         // Ignore one-pixel jitter on the 72×72 minimap. Measure net progress across frames.
         if displacement.x * displacement.x + displacement.y * displacement.y >= 4 {
             checkingEscape = false
+            stalled = false
+            reportedFailure = false
             resetMeasurement(to: current, at: time)
             return normalSteering
         }
+        // At normal capture speed a moving player can advance only one pixel
+        // in two comparisons. Give that step another frame to reach two pixels.
+        guard elapsed >= .milliseconds(750),
+              comparisons >= 2 || (displacement == .zero && elapsed >= .seconds(1)) else { return continuing }
+        if displacement != .zero && comparisons < 3 && elapsed < .milliseconds(1500) {
+            return continuing
+        }
+        stallDetected = !stalled
+        stalled = true
+        guard recovery != .off else { return continuing }
+        if checkingEscape && !reportedFailure {
+            escapeFailed = true
+            reportedFailure = true
+        }
         if checkingEscape && recovery == .turnOnce { return continuing }
-        guard windowStart.duration(to: time) >= .milliseconds(750) else { return continuing }
         checkingEscape = true
         resetMeasurement()
         return .quarterTurn
     }
 
     mutating func interruption() {
-        checkingEscape = false
         resetMeasurement()
     }
 
@@ -134,6 +164,7 @@ struct Circle {
         previous = map
         windowStart = time
         displacement = .zero
+        comparisons = 0
         missedReading = false
     }
 }
