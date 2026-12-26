@@ -303,7 +303,8 @@ final class HybridRun {
         guard !stopped, movement != mode || self.direction != direction ||
                 self.turnInterval != turnInterval || circle.recovery != recovery else { return }
         if self.direction != direction { nextDirection = direction }
-        adaptive = Adaptive()
+        // Editing Circle controls during a guardian fight must preserve the hunt.
+        if self.movement != mode { adaptive = Adaptive() }
         movement = mode
         self.direction = direction
         self.turnInterval = turnInterval

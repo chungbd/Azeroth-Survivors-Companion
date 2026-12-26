@@ -671,6 +671,26 @@ final class HybridTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveCircleEditsKeepTheCurrentGuardianUntilModeChanges() throws {
+        let run = HybridRun(game: FakeMovementInput(), connected: true, movement: .adaptive, direction: .left,
+                            turnInterval: .milliseconds(250), avoid: true, expectedClass: .paladin, diagnostics: nil)
+        var bosses = BossHistory()
+        try bosses.read(event(#"{"type":"start"}"#))
+        let start = ContinuousClock.now
+        for (i, scene) in [Surroundings(heading: 0, flags: [MapTarget(x: 25, y: 0)]),
+                           Surroundings(heading: 0, bossBar: true)].enumerated() {
+            _ = run.adaptive.decide(scene, health: 90, seconds: 90, bosses: bosses,
+                                    settings: .init(hunt: true, guardianCircleInterval: run.turnInterval),
+                                    direction: run.direction, now: start + .milliseconds(i * 500))
+        }
+        XCTAssertEqual(run.adaptive.hunt, .fighting)
+        run.updateMovement(.adaptive, direction: .right, turnInterval: .milliseconds(200), recovery: .turnOnce)
+        XCTAssertEqual(run.adaptive.hunt, .fighting)
+        run.updateMovement(.forward, direction: .right, turnInterval: .milliseconds(200), recovery: .turnOnce)
+        XCTAssertEqual(run.adaptive.hunt, .idle)
+    }
+
+    @MainActor
     func testLiveMovementChangesReleaseKeysAndRestoreLatestSteeringAfterDodge() throws {
         let game = FakeMovementInput()
         let run = HybridRun(game: game, connected: true, movement: .forward, direction: .left,

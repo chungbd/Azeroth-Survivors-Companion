@@ -290,6 +290,10 @@ struct CompanionApp: App {
                 if mode == .adaptive {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("Hunt flagged sub-bosses", isOn: $model.huntFlags)
+                        Toggle("Switch to Circle at sub-bosses", isOn: $model.circleAtSubBoss)
+                            .disabled(!model.huntFlags)
+                        Text("After reaching a flag, use your Circle direction and turn interval until the fight ends. Adaptive then resumes.")
+                            .font(.callout).foregroundStyle(.secondary)
                         Stepper("Stop starting hunts \(model.bossCutoff) seconds before a boss",
                                 value: $model.bossCutoff, in: 1...300)
                         Text("Use a north-up map and launch the game from Companion. The cutoff starts boss preparation. Active hunts continue until the guardian dies or the main boss arrives.")
@@ -312,7 +316,7 @@ struct CompanionApp: App {
                             Picker("Turn direction", selection: $model.circleDirection) {
                                 ForEach(CircleDirection.allCases) { Text($0.rawValue).tag($0) }
                             }.pickerStyle(.segmented)
-                            if mode == .circle {
+                            if mode == .circle || (mode == .adaptive && model.huntFlags && model.circleAtSubBoss) {
                                 Stepper(value: $model.circleTurnMilliseconds, in: Circle.turnRange, step: 50) {
                                     let seconds = Double(model.circleTurnMilliseconds) / 1_000
                                     Text("Turn every \(seconds, format: .number.precision(.fractionLength(2))) seconds")

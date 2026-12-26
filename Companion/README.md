@@ -1,4 +1,4 @@
-# Azeroth Companion 2.0 · Build 18
+# Azeroth Companion 2.0 · Build 19
 
 A separate macOS 14+ app for the Apple silicon version of Azeroth Survivors. It uses the visible game window and reads English labels. V2 also reads structured gameplay events from the game’s terminal output. The layout was calibrated against screenshots of game version 0.148.0. The app uses Tesseract when installed and falls back to macOS Vision when it is absent.
 
@@ -60,6 +60,10 @@ Build 18 measures net movement on a 72 × 72 minimap. A displacement of at least
 Choose **Movement → Adaptive**. The bot moves forward in wide loops. It skips pickup detours below **45%** health and sends Esc and stops at **30%** or lower. You can adjust both thresholds. Adaptive always applies the pause threshold, even when the low-health checkbox is off for other modes. Attack warnings still depend on **Avoid dangerous attacks** and a live game log.
 
 **Hunt flagged sub-bosses** starts off. Launch the game through Companion and use a north-up minimap. The bot looks for a red flag with a yellow exclamation mark. It needs a readable heading, a complete boss countdown, and a game log showing that no main boss is active. If it lacks those signals, it skips new hunts. Steering corrects toward the flag in short turns. A blocked approach times out.
+
+**Switch to Circle at sub-bosses** is optional and starts off. Enable **Hunt flagged sub-bosses**, then turn on this option and set **Turn direction** and **Turn every**. These controls share the settings from Circle mode. You can adjust them during the fight.
+
+When Companion confirms arrival, the status shows **Circle at sub-boss**. Adaptive stays selected and resumes its usual steering when the guardian falls, its hoard appears, a main boss arrives or the game log loses track of the encounter. Low health, dodges and obstacle recovery can temporarily override Circle. Turn the option off to restore the usual guardian steering immediately on the next movement check.
 
 **Stop starting hunts before boss** defaults to 30 seconds. At that point the bot leaves unfinished approaches to prepare for the boss. A nearby flag that disappears on successive readable frames, or disappears as the encounter bar appears, signals arrival. The bot keeps circling during that fight until a guardian defeat, a hoard, or a main boss arrival. Low health and immediate hazards still take priority. The bot never treats a missing flag as proof of a kill.
 

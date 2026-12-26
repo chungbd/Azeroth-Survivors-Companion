@@ -77,6 +77,44 @@ final class AdaptiveTests: XCTestCase {
         XCTAssertEqual(state.hunt, .idle)
     }
 
+    func testSubBossCircleStartsOnArrivalAndReturnsToAdaptive() throws {
+        var state = Adaptive(), bosses = BossHistory()
+        try bosses.read(event(#"{"type":"start"}"#))
+        var settings = AdaptiveSettings(hunt: true, useScene: true, guardianCircleInterval: .milliseconds(350))
+        var now = ContinuousClock.now
+        func step(_ scene: Surroundings, hp: Int = 80) -> AdaptiveMove {
+            now += .milliseconds(400)
+            return state.decide(scene, health: hp, seconds: 90, bosses: bosses, settings: settings,
+                                direction: .right, now: now)
+        }
+        let flag = Surroundings(heading: 0, flags: [MapTarget(x: 24, y: 0)])
+        let clear = Surroundings(heading: 0)
+        XCTAssertEqual(step(flag).mode, .forward)
+        XCTAssertEqual(step(clear).reason, "Checking flag")
+        let fight = step(Surroundings(heading: 0, pressure: .left))
+        XCTAssertEqual(fight.mode, .circle)
+        XCTAssertEqual(fight.direction, .right)
+        XCTAssertEqual(fight.interval, .milliseconds(350))
+        XCTAssertNil(fight.turnFor)
+        XCTAssertEqual(step(clear, hp: 40).reason, "Escape")
+        state.interrupt()
+        XCTAssertEqual(step(clear).reason, "Circle at sub-boss")
+        settings.guardianCircleInterval = nil
+        XCTAssertEqual(step(clear).interval, .milliseconds(220))
+        settings.guardianCircleInterval = .milliseconds(200)
+        XCTAssertEqual(step(clear).interval, .milliseconds(200))
+        try bosses.read(event(#"{"type":"choices","why":"guardian"}"#))
+        XCTAssertEqual(step(clear).reason, "Wide circle")
+        XCTAssertEqual(state.hunt, .idle)
+
+        now += .seconds(3)
+        _ = step(flag)
+        XCTAssertEqual(step(Surroundings(heading: 0, bossBar: true)).reason, "Circle at sub-boss")
+        try bosses.read(event(#"{"type":"banner","kind":"boss","name":"Boss"}"#))
+        XCTAssertEqual(step(clear).reason, "Main boss")
+        XCTAssertEqual(state.hunt, .idle)
+    }
+
     func testNoFalseFightOnMapLossOrInterruption() throws {
         var state = Adaptive(), bosses = BossHistory()
         try bosses.read(event(#"{"type":"start"}"#))

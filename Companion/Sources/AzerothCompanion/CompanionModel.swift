@@ -114,6 +114,12 @@ final class CompanionModel: ObservableObject {
             logSettingsChange()
         }
     }
+    @Published var circleAtSubBoss = UserDefaults.standard.bool(forKey: "circleAtSubBoss") {
+        didSet {
+            UserDefaults.standard.set(circleAtSubBoss, forKey: "circleAtSubBoss")
+            logSettingsChange()
+        }
+    }
     @Published var observeScene = UserDefaults.standard.bool(forKey: "useAdaptiveScene") {
         didSet {
             UserDefaults.standard.set(observeScene, forKey: "useAdaptiveScene")
@@ -136,7 +142,8 @@ final class CompanionModel: ObservableObject {
     }
     var adaptiveSettings: AdaptiveSettings {
         AdaptiveSettings(hunt: huntFlags, cutoff: bossCutoff, escape: max(escapeThreshold, min(100, healthThreshold + 1)),
-                         pause: min(99, healthThreshold), useScene: observeScene)
+                         pause: min(99, healthThreshold), useScene: observeScene,
+                         guardianCircleInterval: circleAtSubBoss ? .milliseconds(circleTurnMilliseconds) : nil)
     }
     @Published var pauseAtLowHealth = UserDefaults.standard.bool(forKey: "pauseAtLowHealth") {
         didSet {
@@ -716,6 +723,7 @@ final class CompanionModel: ObservableObject {
             "class": .text(hero.rawValue), "movement": .text(library.mode.rawValue),
             "primarySpell": .text(library.primaryName ?? "None"),
             "huntFlags": .flag(huntFlags), "bossCutoff": .integer(bossCutoff),
+            "circleAtSubBoss": .flag(circleAtSubBoss),
             "escapeThreshold": .integer(adaptiveSettings.escape), "adaptiveScene": .flag(observeScene),
             "skillSet": .integer(library.activeSkillSet.rawValue), "itemSet": .integer(library.activeItemSet.rawValue),
             "favoriteSpells": .strings(library.spells.filter { selectedSpells.contains($0.id) }.compactMap(\.name).sorted()),

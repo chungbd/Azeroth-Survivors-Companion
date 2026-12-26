@@ -37,6 +37,7 @@ struct AdaptiveSettings {
     var escape = 45
     var pause = 30
     var useScene = false
+    var guardianCircleInterval: Duration? = nil
 
     func shouldPause(_ health: Int) -> Bool { health <= pause }
 }
@@ -143,6 +144,10 @@ struct Adaptive {
         if hunt == .fighting {
             // The damage meter, effects or a reward can temporarily hide the
             // bar. Only a defeat, main boss, or loss of log certainty ends combat.
+            if let interval = settings.guardianCircleInterval {
+                return AdaptiveMove(mode: .circle, direction: direction, interval: interval,
+                                    reason: "Circle at sub-boss")
+            }
             return arc("Fighting guardian", safe, safe == nil ? 220 : 145)
         }
         if preparing {
