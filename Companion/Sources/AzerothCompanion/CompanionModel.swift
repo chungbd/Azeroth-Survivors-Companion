@@ -437,7 +437,7 @@ final class CompanionModel: ObservableObject {
                     gamePaused = false
                     offerOpenAtReconnect = nil
                     sessionRewards.reset()
-                case "resume":
+                case "resume", "defeat", "victory":
                     offerOpenAtReconnect = nil
                     sessionRewards.clearDialog()
                 case "choices":
@@ -461,7 +461,13 @@ final class CompanionModel: ObservableObject {
                 sessionRewards.clearDialog()
             }
         }
-        if let hybrid, hybrid.pid == monitor?.pid { hybrid.receive(entries) }
+        if let hybrid, hybrid.pid == monitor?.pid {
+            let wasRunning = hybrid.endReason == nil
+            hybrid.receive(entries)
+            if wasRunning, let result = hybrid.endReason, result == "defeat" || result == "victory" {
+                status = result == "defeat" ? "Defeat. Bot stopped." : "Victory. Bot stopped."
+            }
+        }
     }
 
     func openLog() {
@@ -784,6 +790,7 @@ final class CompanionModel: ObservableObject {
         let run = HybridRun(game: game, connected: live, movement: library.mode, direction: circleDirection,
                             turnInterval: .milliseconds(circleTurnMilliseconds), avoid: avoidDangerousAttacks,
                             expectedClass: library.hero, diagnostics: diagnostics, recovery: obstacleRecovery)
+        run.monitorCombat()
         run.updateSkills(from: library)
         run.onTreasureStatus = { [weak self] message in self?.treasureCaptureStatus = message }
         hybrid = run
@@ -807,6 +814,56 @@ final class CompanionModel: ObservableObject {
         var recovery: ScreenRecovery?
         var reconnect = false
         var lastScreenError: String?
+        func syncRewardResume() {
+            if lastResume != run.resumeCount {
+                lastResume = run.resumeCount
+                heldForReward = false
+                run.reward.hideReward()
+                confirmedGameplay = 0
+            }
+        }
+        func watchCapture(_ window: GameWindow) -> Task<Void, Never> {
+            let captures = window.observeCapture()
+            let accept: @MainActor (CombatFrame) -> Void = { [weak self, weak run] sample in
+                guard let self, let run, self.hybrid === run, run.game === window else { return }
+                syncRewardResume()
+                guard !heldForReward else { return }
+                let threshold = run.movement == .adaptive ? self.adaptiveSettings.pause :
+                    (self.pauseAtLowHealth ? self.healthThreshold : nil)
+                do {
+                    if let message = try run.observeCombat(sample, threshold: threshold, at: clock.now) {
+                        self.status = message
+                        return
+                    }
+                    if recovery == nil, try run.resumeMovementFromCombat(at: clock.now, adaptiveMove: {
+                        var adaptive = run.adaptive
+                        return adaptive.decide(Surroundings(), health: run.latestHealth, seconds: nil,
+                                               bosses: run.connected ? self.bossHistory : BossHistory(),
+                                               settings: self.adaptiveSettings, direction: run.direction, now: clock.now)
+                    }) {
+                        startedRun = true
+                        self.status = "\(run.movement.rawValue) · moving"
+                    }
+                } catch {
+                    run.halt("combat_input_failed")
+                    diagnostics?.event(.errors, "combat_input_failed", ["reason": .text(error.localizedDescription)])
+                    self.status = "Bot stopped. \(error.localizedDescription)"
+                }
+            }
+            return Task.detached { [weak run] in
+                for await capture in captures {
+                    guard !Task.isCancelled else { break }
+                    guard clock.now - capture.time < CombatDetection.captureLimit else { continue }
+                    let maySkipRetries = await run?.hasRecentGameTime(at: clock.now + .milliseconds(125)) ?? false
+                    let sample = Recognition.combatFrame(GameFrame(capture.image), at: capture.time,
+                                                         retryHUD: !maySkipRetries)
+                    diagnostics?.combatTiming(frameAge: elapsedMilliseconds(clock.now - capture.time),
+                                              captureGap: capture.previousCapture.map { elapsedMilliseconds(capture.time - $0) })
+                    if !Task.isCancelled { await accept(sample) }
+                }
+            }
+        }
+        var captureTask = watchCapture(window)
         func beginRecovery(_ cause: String) {
             guard recovery == nil else { return }
             recovery = ScreenRecovery(started: clock.now)
@@ -822,6 +879,7 @@ final class CompanionModel: ObservableObject {
             lastScreenError = nil
         }
         defer {
+            captureTask.cancel()
             game.stopCapture()
             endRecovery(Task.isCancelled ? "user_stop" : run.endReason ?? "run_ended")
         }
@@ -829,6 +887,7 @@ final class CompanionModel: ObservableObject {
 
         while true {
             try Task.checkCancellation()
+            if run.endReason != nil && !run.returnedToRoster { return }
             if let hero = run.classMismatch {
                 throw CompanionError.message("The game selected \(hero). Choose that class in Companion before starting.")
             }
@@ -853,6 +912,7 @@ final class CompanionModel: ObservableObject {
             let adaptiveFrame = run.movement == .adaptive
             let useScene = observeScene || huntFlags
             var stage = "capture"
+            let inputRevision: Int
             do {
                 if reconnect {
                     stage = "reconnect"
@@ -861,11 +921,13 @@ final class CompanionModel: ObservableObject {
                     run.reconnect(replacement)
                     game = replacement
                     self.game = replacement
+                    captureTask.cancel()
+                    captureTask = watchCapture(replacement)
                     reconnect = false
                     stage = "capture"
                 }
-                frame = try await game.runFrame()
-                capturedAt = clock.now
+                inputRevision = run.inputRevision
+                (frame, capturedAt) = try await game.timedRunFrame()
                 if let failures = recovery?.captureFailures, failures > 0 {
                     recovery?.captured(at: capturedAt)
                     lastScreenError = nil
@@ -898,6 +960,7 @@ final class CompanionModel: ObservableObject {
                 diagnostics?.event(.errors, "screen_recovery_error", ["stage": .text(stage), "reason": .text(error.localizedDescription)])
                 reconnect = stage != "recognition"
                 if reconnect {
+                    captureTask.cancel()
                     game.stopCapture()
                     recovery?.captureFailed()
                 }
@@ -907,18 +970,14 @@ final class CompanionModel: ObservableObject {
                 continue
             }
             try Task.checkCancellation()
+            if run.endReason != nil && !run.returnedToRoster { return }
             // OCR can finish after a reward, resume, or pause changed the screen.
             guard revision == run.revision, run.classMismatch == nil, !run.returnedToRoster else {
                 recovery?.verifiedFrames = 0
                 continue
             }
             let duration = elapsedMilliseconds(clock.now - capturedAt)
-            if lastResume != run.resumeCount {
-                lastResume = run.resumeCount
-                heldForReward = false
-                run.reward.hideReward()
-                confirmedGameplay = 0
-            }
+            syncRewardResume()
 
             if !run.reward.manual, let swap = run.reward.pendingAmuletSwap, !run.paused, run.connected,
                let submission = run.reward.submission, capturedAt - submission.at < .seconds(5) {
@@ -1036,12 +1095,9 @@ final class CompanionModel: ObservableObject {
                 run.reward.hideReward()
                 let adaptive = run.movement == .adaptive
                 let readingHealth = adaptive || pauseAtLowHealth
-                let health = readingHealth ? Recognition.playerHealthPercent(frame) : nil
+                let health = run.hasCombatEvidence(at: clock.now) ? run.latestHealth : nil
                 diagnostics?.recognition(state: "gameplay", duration: duration, retried: read.retried, health: health,
-                                         readingHealth: readingHealth, unknownFrames: unknownFrames, reason: nil)
-                if readingHealth, health == nil {
-                    diagnostics?.crop("health_unreadable", frame: frame, regions: [Recognition.healthRegion(in: frame)])
-                }
+                                         readingHealth: false, unknownFrames: unknownFrames, reason: nil)
                 if run.paused {
                     endRecovery("game_paused")
                     run.suspendMovement("game_paused")
@@ -1077,23 +1133,21 @@ final class CompanionModel: ObservableObject {
                 }
                 confirmedGameplay = 0
                 gameplayTimeout = GameplayTimeout()
-                if let health, adaptive ? adaptiveSettings.shouldPause(health) : health <= healthThreshold {
-                    run.halt("low_health")
-                    try game.tap(53)
-                    diagnostics?.event(.events, "low_health", ["healthPercent": .integer(health)])
-                    status = "Health \(health)% · sent Esc and stopped the bot."
-                    return
-                }
                 startedRun = true
                 unknownFrames = 0
-                if adaptive && (clock.now - capturedAt > .milliseconds(1200) || !adaptiveFrame) {
-                    run.suspendMovement("stale_adaptive_frame")
-                    status = "Adaptive · waiting for a fresh gameplay image"
+                // A delayed full read must pass the current combat and health checks
+                // before it changes steering or considers a new hunt.
+                guard inputRevision == run.inputRevision, run.hasCombatEvidence(at: clock.now) else {
+                    status = "Waiting for fresh combat and health readings"
                     break
                 }
-                if try run.pauseIfHealthUnreadable(readingHealth && health == nil) {
-                    status = "Health unreadable for three checks · sent Esc and stopped the bot."
-                    return
+                guard run.canSteer(revision: inputRevision, at: clock.now) else {
+                    status = readingHealth && health == nil ? "Health unreadable · retrying" : "Waiting for safe movement"
+                    break
+                }
+                if adaptive && (clock.now - capturedAt > .milliseconds(1200) || !adaptiveFrame) {
+                    status = "Adaptive · waiting for a fresh steering image"
+                    break
                 }
                 run.gameplaySeen(at: capturedAt)
                 let mapCrop = frame.crop(Recognition.minimap)
@@ -1122,6 +1176,7 @@ final class CompanionModel: ObservableObject {
                     let jump: (() -> Void)? = steering == .quarterTurn && run.circle.recovery == .turnOnce ? {
                         diagnostics?.event(.movement, "obstacle_jump", ["key": .text("Spacebar")])
                     } : nil
+                    guard run.canSteer(revision: inputRevision, at: clock.now) else { break }
                     try game.steer(direction, turnInterval: interval, mode: steering, turnFor: turnFor, onJump: jump)
                     run.closeMovementInterruption("movement_resumed")
                     if !turning, run.circle.measurementFailed {
@@ -1210,6 +1265,16 @@ final class CompanionModel: ObservableObject {
                               capturedAt - pending.received >= .seconds(5) {
                         manualReward(run, reason: "The logged reward could not be confirmed on screen.")
                     }
+                }
+                if case .unknown = read.screen, !heldForReward, recovery == nil,
+                   run.hasCombatEvidence(at: clock.now) {
+                    run.gameplayUncertain()
+                    gameplayTimeout = GameplayTimeout()
+                    if game.steering != nil || run.dodging {
+                        status = "Moving · combat confirmed without the full HUD"
+                        run.continueThroughHUDMiss(at: capturedAt)
+                    }
+                    break
                 }
                 run.suspendMovement("hud_unreadable")
                 lastMovement = nil

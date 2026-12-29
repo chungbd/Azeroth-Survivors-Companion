@@ -764,28 +764,161 @@ final class HybridTests: XCTestCase {
     }
 
     @MainActor
-    func testHealthLossRequiresConsecutiveChecksAndStopsAdaptiveDodgeOnce() throws {
+    func testUnreadableHealthReleasesMovementAndPausesAfterOneSecond() throws {
         let game = FakeMovementInput()
         let run = HybridRun(game: game, connected: true, movement: .adaptive, direction: .right,
                             turnInterval: .milliseconds(200), avoid: true, expectedClass: .paladin, diagnostics: nil)
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(false))
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
-        run.suspendMovement("reward_screen")
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
-        XCTAssertTrue(game.taps.isEmpty)
-        let warning = try event(#"{"type":"hz","id":1,"kind":"danger","shape":"cone","t":10,"t1":11}"#)
-        run.receive([.event(warning, ContinuousClock.now)])
-        run.gameplaySeen(at: .now)
-        XCTAssertTrue(game.dodgeKeysDown)
-        XCTAssertTrue(try run.pauseIfHealthUnreadable(true))
-        XCTAssertFalse(run.dodging)
-        XCTAssertFalse(game.dodgeKeysDown)
+        let start = ContinuousClock.now
+        for index in 0..<8 {
+            let time = start + .milliseconds(125 * index)
+            let sample = CombatFrame(time: time, blocker: nil, elapsed: 40, score: true)
+            XCTAssertNil(try run.observeCombat(sample, threshold: 30, at: time, schedule: false))
+            XCTAssertNil(game.steering)
+            XCTAssertTrue(game.taps.isEmpty)
+        }
+        let time = start + .seconds(1)
+        let sample = CombatFrame(time: time, blocker: nil, elapsed: 41, score: true)
+        XCTAssertNotNil(try run.observeCombat(sample, threshold: 30, at: time, schedule: false))
         XCTAssertEqual(run.endReason, "health_unreadable")
-        XCTAssertFalse(try run.pauseIfHealthUnreadable(true))
+        XCTAssertNil(try run.observeCombat(sample, threshold: 30, at: time, schedule: false))
         XCTAssertEqual(game.taps, [53])
+    }
+
+    @MainActor
+    func testIndependentLowHealthCheckHonorsThresholdAndManualStop() throws {
+        for manuallyStopped in [false, true] {
+            let game = FakeMovementInput()
+            let run = HybridRun(game: game, connected: false, movement: .circle, direction: .right,
+                                turnInterval: .milliseconds(200), avoid: false,
+                                expectedClass: .paladin, diagnostics: nil)
+            let time = ContinuousClock.now
+            if manuallyStopped { run.halt("user_stop") }
+            let sample = CombatFrame(time: time, blocker: nil, health: 30, elapsed: 40, score: true)
+            _ = try run.observeCombat(sample, threshold: 30, at: time, schedule: false)
+            XCTAssertNil(game.steering)
+            XCTAssertEqual(run.endReason, manuallyStopped ? "user_stop" : "low_health")
+            XCTAssertEqual(game.taps, manuallyStopped ? [] : [53])
+        }
+    }
+
+    @MainActor
+    func testCaptureDeadlineReleasesInputAndRejectsLateFrame() throws {
+        let game = FakeMovementInput()
+        let run = HybridRun(game: game, connected: true, movement: .circle, direction: .right,
+                            turnInterval: .milliseconds(200), avoid: false, expectedClass: .paladin, diagnostics: nil)
+        let start = ContinuousClock.now
+        let revision = run.inputRevision
+        let first = CombatFrame(time: start, blocker: nil, health: 80, elapsed: 40, score: true)
+        _ = try run.observeCombat(first, threshold: 30, at: start, schedule: false)
+        _ = try run.observeCombat(first, threshold: 30, at: start + .milliseconds(200), schedule: false)
+        run.checkCombatDeadline(at: start + .milliseconds(249), schedule: false)
+        XCTAssertNotNil(game.steering)
+        run.checkCombatDeadline(at: start + .milliseconds(250), schedule: false)
+        XCTAssertNil(game.steering)
+        let late = CombatFrame(time: start + .milliseconds(200), blocker: nil, health: 80, elapsed: 40, score: true)
+        _ = try run.observeCombat(late, threshold: 30, at: start + .milliseconds(260), schedule: false)
+        XCTAssertFalse(run.canSteer(revision: revision, at: start + .milliseconds(260)))
+        XCTAssertFalse(run.hasCombatEvidence(at: start + .milliseconds(260)))
+        XCTAssertTrue(game.taps.isEmpty)
+    }
+
+    @MainActor
+    func testCaptureWatchdogReleasesKeysWithoutAnotherScreenRead() async throws {
+        let game = FakeMovementInput()
+        let run = HybridRun(game: game, connected: false, movement: .forward, direction: .right,
+                            turnInterval: .milliseconds(200), avoid: false, expectedClass: .paladin, diagnostics: nil)
+        let released = expectation(description: "Capture watchdog released movement")
+        let start = ContinuousClock.now
+        game.onReleaseMovement = {
+            XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .milliseconds(250))
+            released.fulfill()
+        }
+        let sample = CombatFrame(time: start, blocker: nil, health: 80, elapsed: 40, score: true)
+        _ = try run.observeCombat(sample, threshold: 30, at: start)
+        await fulfillment(of: [released], timeout: 2)
+        XCTAssertNil(game.steering)
+        XCTAssertTrue(game.taps.isEmpty)
+    }
+
+    @MainActor
+    func testHealthRetryCancelsOnRecoveryOverlayOrMissingFrames() throws {
+        for interruption in ["healthy", "reward_visible", "capture_stale", "disabled"] {
+            let game = FakeMovementInput()
+            let run = HybridRun(game: game, connected: false, movement: .forward, direction: .right,
+                                turnInterval: .milliseconds(200), avoid: false,
+                                expectedClass: .paladin, diagnostics: nil)
+            let start = ContinuousClock.now
+            for index in 0..<8 {
+                let time = start + .milliseconds(125 * index)
+                _ = try run.observeCombat(CombatFrame(time: time, blocker: nil, elapsed: 40, score: true),
+                                          threshold: 30, at: time, schedule: false)
+            }
+            let time = start + .seconds(1)
+            if interruption == "capture_stale" {
+                run.checkCombatDeadline(at: time + .milliseconds(125), schedule: false)
+            } else {
+                let sample = CombatFrame(time: time, blocker: interruption == "reward_visible" ? interruption : nil,
+                                         health: interruption == "healthy" ? 90 : nil, elapsed: 41, score: true)
+                _ = try run.observeCombat(sample, threshold: interruption == "disabled" ? nil : 30,
+                                          at: time, schedule: false)
+            }
+            XCTAssertNil(run.endReason, interruption)
+            XCTAssertTrue(game.taps.isEmpty, interruption)
+        }
+    }
+
+    @MainActor
+    func testHybridCanResumeWithoutHUDAndPauseStillWins() throws {
+        let game = FakeMovementInput()
+        game.steering = nil
+        let run = HybridRun(game: game, connected: true, movement: .circle, direction: .right,
+                            turnInterval: .milliseconds(200), avoid: false, expectedClass: .paladin, diagnostics: nil)
+        func fallback() -> AdaptiveMove {
+            XCTFail("Circle should use its own steering")
+            return AdaptiveMove(mode: .forward, direction: .right, interval: .zero, reason: "Test")
+        }
+        let start = ContinuousClock.now
+        run.receive([.event(try event(#"{"type":"start"}"#), start)])
+        let fresh = start + .milliseconds(25)
+        _ = try run.observeCombat(CombatFrame(time: fresh, blocker: nil, health: 80),
+                                  threshold: 30, at: fresh, schedule: false)
+        XCTAssertTrue(try run.resumeMovementFromCombat(at: fresh, adaptiveMove: fallback))
+        XCTAssertEqual(game.steering, .circle)
+
+        let paused = fresh + .milliseconds(75)
+        run.receive([.event(try event(#"{"type":"paused"}"#), paused)])
+        let next = paused + .milliseconds(25)
+        _ = try run.observeCombat(CombatFrame(time: next, blocker: nil, health: 10, elapsed: 40, score: true),
+                                  threshold: 30, at: next, schedule: false)
+        XCTAssertFalse(try run.resumeMovementFromCombat(at: next, adaptiveMove: fallback))
+        XCTAssertNil(game.steering)
+        XCTAssertTrue(game.taps.isEmpty)
+    }
+
+    @MainActor
+    func testTimerGapKeepsExistingMovementAcrossAllMovingModes() throws {
+        for mode in [MovementMode.forward, .circle, .adaptive] {
+            let game = FakeMovementInput()
+            game.steering = mode == .forward ? .forward : .circle
+            let run = HybridRun(game: game, connected: true, movement: mode, direction: .right,
+                                turnInterval: .milliseconds(200), avoid: false,
+                                expectedClass: .paladin, diagnostics: nil)
+            let start = ContinuousClock.now
+            let first = CombatFrame(time: start, blocker: nil, health: 80, elapsed: 40, score: true)
+            _ = try run.observeCombat(first, threshold: 30, at: start, schedule: false)
+            run.receive([.event(try event(#"{"type":"hzt","t":40}"#), start)])
+            for offset in Array(stride(from: 125, through: 4000, by: 125)) + [4020] {
+                let time = start + .milliseconds(offset)
+                run.receive([.event(try event(#"{"type":"hzt","t":\#(40 + Double(offset) / 1000)}"#), time)])
+                _ = try run.observeCombat(CombatFrame(time: time, blocker: nil, health: 80, score: true),
+                                          threshold: 30, at: time, schedule: false)
+                XCTAssertNotNil(game.steering, "\(mode) at \(offset)")
+            }
+            let stale = start + .milliseconds(4270)
+            run.checkCombatDeadline(at: stale, schedule: false)
+            XCTAssertNil(game.steering)
+            XCTAssertTrue(game.taps.isEmpty)
+        }
     }
 
     @MainActor
@@ -848,6 +981,23 @@ final class HybridTests: XCTestCase {
         XCTAssertTrue(Recognition.hasGameplayScore("Reset x 58. Gold 5 cathe: 20 AT, 65%)"))
         XCTAssertFalse(Recognition.hasGameplayScore("Reset x 58. Gold 5"))
         XCTAssertFalse(Recognition.hasGameplayScore("Gold cathe: 20"))
+    }
+
+    @MainActor
+    func testTerminalGameEventReleasesMovementWithoutHUDTimeout() throws {
+        for result in ["defeat", "victory"] {
+            let game = FakeMovementInput()
+            let run = HybridRun(game: game, connected: true, movement: .circle, direction: .right,
+                                turnInterval: .milliseconds(200), avoid: false,
+                                expectedClass: .paladin, diagnostics: nil)
+            let time = ContinuousClock.now
+            run.receive([.event(try event(#"{"type":"\#(result)"}"#), time)])
+            XCTAssertEqual(run.endReason, result)
+            XCTAssertNil(game.steering)
+            let sample = CombatFrame(time: time, blocker: nil, health: 80, elapsed: 30, score: true)
+            XCTAssertNil(try run.observeCombat(sample, threshold: 30, at: time, schedule: false))
+            XCTAssertTrue(game.taps.isEmpty)
+        }
     }
 
     @MainActor
@@ -937,6 +1087,7 @@ private final class FakeMovementInput: RunMovementInput {
     var steeringInterval: Duration?
     var directions: [CircleDirection] = []
     var dodgeKeysDown = false
+    var onReleaseMovement: (() -> Void)?
 
     var taps: [UInt16] = []
     func tap(_ key: UInt16) throws { taps.append(key) }
@@ -953,5 +1104,6 @@ private final class FakeMovementInput: RunMovementInput {
     func releaseMovement() {
         steering = nil
         dodgeKeysDown = false
+        onReleaseMovement?()
     }
 }

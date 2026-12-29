@@ -1,4 +1,4 @@
-# Azeroth Companion 2.0 · Build 19
+# Azeroth Companion 2.0 · Build 21
 
 A separate macOS 14+ app for the Apple silicon version of Azeroth Survivors. It uses the visible game window and reads English labels. V2 also reads structured gameplay events from the game’s terminal output. The layout was calibrated against screenshots of game version 0.148.0. The app uses Tesseract when installed and falls back to macOS Vision when it is absent.
 
@@ -39,9 +39,29 @@ Select a status or error message and press **Command–C**, or click the copy ic
 In Standing, Forward and Circle, enable **Press Esc at low health** and set **Health threshold** (1–100%, default 30%). In Adaptive, use **Pause and stop at**. Companion releases movement, sends Esc once and stops the bot when either condition occurs.
 
 - A health reading is at or below the selected threshold.
-- Three consecutive gameplay checks cannot read the health bar. A readable bar or a movement suspension resets the count.
+- Fresh captures continue to show confirmed gameplay, but the health bar is unreadable for one second. Movement releases when the health reading first fails. A readable bar cancels the retry and restores the normal threshold check.
 
-Build 18 samples five rows of the bar so it can read through the white Health label. If the label covers the edge of the fill, Companion uses the last visible green column and may pause early. Health is checked on captured frames, so a sudden hit can take you below the threshold between checks. Resume the game manually and click **Start Bot** when ready.
+Companion checks health on fresh captures while full screen recognition runs separately. The reader samples five rows so it can read through the white Health label. If the label covers the edge of the fill, Companion uses the last visible green column and may pause early. A sudden hit can take you below the threshold between captures. Resume the game manually and click **Start Bot** when ready.
+
+### Continuous movement during combat
+
+Forward, Circle and Adaptive can continue their current movement if full recognition misses the timer or score but fresh health and other signals still confirm combat. This includes Circle at sub-bosses.
+
+In Hybrid mode, Companion checks the live log first. Advancing game time or fresh motion in the arena or on the minimap during a logged combat phase can confirm play. When neither confirms play, Companion falls back to reading the game screen. Rewards, menus and pauses take priority in both modes.
+
+Companion releases movement after 250 ms without a usable fresh capture. A capture stall alone never sends Esc. Confirmed live combat or a recognized HUD can resume basic movement. A new sub-boss hunt still needs a complete boss countdown and fresh steering evidence.
+
+### Build 21 live retest
+
+The December 29, 2026 retest used a Paladin in Hybrid mode, circling right every 200 ms. After a manual Level-Up pick, the bot resumed movement and used both the live game log and screen recognition to confirm combat.
+
+| Check | Result |
+| --- | --- |
+| Movement through an unreadable HUD | Circle kept moving for 2.57 seconds through the logged recognition gap. The game log confirmed combat during the gap. |
+| Capture freshness | The 250 ms cutoff produced nine brief movement stops. They totaled 1.71 seconds, and the longest lasted 0.32 seconds. Circle resumed after each stop. |
+| Low-health pause | At the configured 30% threshold, Companion released movement, sent Esc once, and stopped. |
+
+The signed preview used in the retest was installed as Build 21. The installed app opened with Screen Recording and input event access enabled.
 
 ### Attack avoidance
 
@@ -141,10 +161,12 @@ Start with the stop reason in `summary.txt` and the initial preferences in `sett
 | Symptom | What to check |
 | --- | --- |
 | The bot stopped near low health | Look for `low_health` and `healthPercent` in `events.jsonl`. The percentage is the reading that triggered Esc. |
-| The bot stopped with `health_unreadable` | Look for `health_read_timeout` in `events.jsonl` and inspect the health crops linked from `recognition.jsonl`. The screenshot cooldown means one crop can represent several missed readings. |
+| The bot stopped with `health_unreadable` | Look for `health_read_timeout` in `events.jsonl` and `combat_health_unreadable_started` in `recognition.jsonl`. |
 | Warnings appeared without a dodge | Check `avoidDangerousAttacks` in `settings.json` and any `avoidance_changed` events. In `hazards.jsonl`, inspect `avoidance` and match `hazardId` to `dodge_started` and `dodge_finished`. |
 | The bot turned repeatedly | In `movement.jsonl`, compare `obstacle_turn` with `obstacle_recovered` or `obstacle_still_blocked`. Build 18 records `windowMs`, `comparisons`, `displacementX` and `displacementY` for each measurement. |
-| The game window stopped updating | Check for `hud_timeout` or `screen_recovery_error` in `errors.jsonl`. Keep the game window open and unminimized. |
+| Movement stopped when the game window stopped updating | Look for `capture_expired` and `combat_frame_timing` in `recognition.jsonl` and `capture_stale` in `movement.jsonl`. Compare the capture gap, the age of the processed frame and the release delay. Keep the game window open and unminimized. |
+| The timer or score was unreadable during movement | Check `combat_evidence` in `recognition.jsonl` for the selected source and `combat_movement_resumed` in `movement.jsonl` for input restored from a fresh combat check. |
+| The run ended on a defeat or victory screen | In Hybrid mode, look for `game_ended` in `events.jsonl`. The bot releases movement when it receives the result. |
 
 ## Rebuilds and permissions
 

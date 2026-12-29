@@ -63,6 +63,8 @@ final class RunDiagnostics {
     private var lastOCRState: String?
     private var lastHealth: Int?
     private var healthUnreadable = false
+    private var combatHealthUnreadable = false
+    private var lastCombatTiming: ContinuousClock.Instant?
     private var level: Int?
     private var gameBuild: String?
     private var connectionMode: String?
@@ -138,6 +140,37 @@ final class RunDiagnostics {
             if let health { data["healthPercent"] = .integer(health) }
             if let reason { data["reason"] = .text(reason) }
             self.write(.recognition, "screen_sample", data, at: now)
+        }
+    }
+
+    func combatTiming(frameAge: Double, captureGap: Double?) {
+        let now = clock.now
+        queue.async {
+            guard !self.finished else { return }
+            self.recordTiming("Combat check frame age", frameAge)
+            if let captureGap { self.recordTiming("Capture gap", captureGap) }
+            let missedDeadline = frameAge >= 250 || (captureGap ?? 0) >= 250
+            guard missedDeadline || self.lastCombatTiming.map({ now - $0 >= .seconds(5) }) ?? true else { return }
+            self.lastCombatTiming = now
+            var timing: [String: LogValue] = ["frameAgeMs": .number(frameAge)]
+            if let captureGap { timing["captureGapMs"] = .number(captureGap) }
+            self.write(.recognition, "combat_frame_timing", timing, at: now)
+        }
+    }
+
+    func combatHealth(_ percent: Int?, confirmed: Bool, protecting: Bool) {
+        guard confirmed else { return }
+        let now = clock.now
+        queue.async {
+            guard !self.finished else { return }
+            self.counts["combat_health_checks", default: 0] += 1
+            if let percent { self.lastHealth = percent }
+            let unreadable = protecting && percent == nil
+            if unreadable { self.counts["combat_health_unreadable", default: 0] += 1 }
+            guard unreadable != self.combatHealthUnreadable else { return }
+            self.combatHealthUnreadable = unreadable
+            self.write(.recognition, unreadable ? "combat_health_unreadable_started" : "combat_health_readable",
+                       percent.map { ["healthPercent": .integer($0)] } ?? [:], at: now)
         }
     }
 
@@ -297,7 +330,9 @@ final class RunDiagnostics {
             ("Waiting for combat", "frames_waiting"), ("Paused frames", "frames_paused"),
             ("Menu frames", "frames_menu"), ("Dimmed HUD frames", "frames_obscured"),
             ("Unrecognized frames", "frames_unknown"),
-            ("Unreadable health frames", "health_unreadable"), ("Malformed events", "malformed_game_event"),
+            ("Combat health checks", "combat_health_checks"), ("Unreadable combat health checks", "combat_health_unreadable"),
+            ("HUD gaps with continuous movement", "hud_miss_movement_continued"), ("Capture deadlines exceeded", "capture_expired"),
+            ("Malformed events", "malformed_game_event"),
             ("Reward inputs without confirmation", "reward_timeout"), ("HUD timeouts", "hud_timeout")
         ]
         heading.append("")

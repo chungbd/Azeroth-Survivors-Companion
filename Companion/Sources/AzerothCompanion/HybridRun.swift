@@ -254,7 +254,16 @@ final class HybridRun {
     private var playerChoice: (slot: Int, at: ContinuousClock.Instant)?
     private var hazards = HazardTracker()
     private var lastGameplay: ContinuousClock.Instant?
-    private var unreadableHealthFrames = 0
+    private var combat = CombatDetection()
+    private var monitorsCombat = false
+    private var combatDeadline: Task<Void, Never>?
+    private var combatValidAfter: ContinuousClock.Instant?
+    private var healthArmed = false
+    private var healthPermitsMovement = false
+    private var reportedCombatSource: CombatDetection.Source?
+    private var continuedMovementAt: ContinuousClock.Instant?
+    private(set) var inputRevision = 0
+    var latestHealth: Int? { combat.frame?.health }
     private var movementSuspendedAt: ContinuousClock.Instant?
     private var nextDirection: CircleDirection
     private var dodgeTask: Task<Void, Never>?
@@ -313,11 +322,13 @@ final class HybridRun {
         if mode == .standing {
             suspendMovement("standing_selected")
         } else if !dodging {
+            inputRevision += 1
             game.releaseMovement()
         }
     }
 
     func gameplaySeen(at time: ContinuousClock.Instant) {
+        endHUDContinuation(at: clock.now, reason: "hud_verified")
         enteredCombat = true
         dismissedTreasure = nil
         lastGameplay = time
@@ -327,24 +338,164 @@ final class HybridRun {
 
     func gameplayUncertain() { lastGameplay = nil }
 
-    // Only confirmed gameplay frames count. A missing reading is not zero HP.
-    func pauseIfHealthUnreadable(_ unreadable: Bool) throws -> Bool {
-        guard unreadable, !stopped, !paused, reward.pending == nil, !reward.manual else {
-            unreadableHealthFrames = 0
-            return false
+    func continueThroughHUDMiss(at time: ContinuousClock.Instant) {
+        guard continuedMovementAt == nil else { return }
+        continuedMovementAt = time
+        diagnostics?.event(.movement, "hud_miss_movement_continued")
+    }
+
+    private func endHUDContinuation(at time: ContinuousClock.Instant, reason: String) {
+        guard let start = continuedMovementAt else { return }
+        continuedMovementAt = nil
+        diagnostics?.event(.movement, "hud_miss_continuation_ended",
+                           ["reason": .text(reason), "durationMs": .number(elapsedMilliseconds(time - start))])
+    }
+
+    private var combatAllowed: Bool {
+        !stopped && !paused && reward.pending == nil && !reward.manual && !returnedToRoster && classMismatch == nil
+    }
+
+    func canSteer(revision: Int, at now: ContinuousClock.Instant) -> Bool {
+        revision == inputRevision && combatAllowed && healthPermitsMovement && combat.evidence(at: now) != nil
+    }
+
+    func monitorCombat() { monitorsCombat = true }
+
+    func hasCombatEvidence(at now: ContinuousClock.Instant) -> Bool {
+        combatAllowed && combat.evidence(at: now) != nil
+    }
+
+    func resumeMovementFromCombat(at now: ContinuousClock.Instant, adaptiveMove: () -> AdaptiveMove) throws -> Bool {
+        guard movement != .standing, game.steering == nil, !dodging, combatAllowed, healthPermitsMovement,
+              let source = combat.evidence(at: now)?.source, source == .gameLog || source == .hud else { return false }
+        if movement == .adaptive {
+            // The fast path supplies no countdown or target for a new hunt.
+            let move = adaptiveMove()
+            try game.steer(move.direction, turnInterval: move.interval, mode: move.mode)
+        } else {
+            try game.steer(direction, turnInterval: turnInterval, mode: movement == .circle ? .circle : .forward)
         }
-        unreadableHealthFrames += 1
-        guard unreadableHealthFrames >= 3 else { return false }
-        halt("health_unreadable")
-        try game.tap(53)
-        diagnostics?.event(.events, "health_read_timeout")
+        enteredCombat = true
+        closeMovementInterruption("movement_resumed")
+        diagnostics?.event(.movement, "combat_movement_resumed", ["source": .text(source.rawValue)])
         return true
     }
 
-    func suspendMovement(_ reason: String) {
-        unreadableHealthFrames = 0
-        if game.steering != nil && movementSuspendedAt == nil {
-            movementSuspendedAt = clock.now
+    func hasRecentGameTime(at now: ContinuousClock.Instant) -> Bool {
+        combatAllowed && combat.hasRecentGameTime(at: now)
+    }
+
+    func observeCombat(_ sample: CombatFrame, threshold: Int?, at now: ContinuousClock.Instant,
+                       schedule: Bool = true) throws -> String? {
+        guard combatAllowed, now - sample.time < CombatDetection.captureLimit,
+              combatValidAfter.map({ sample.time >= $0 }) ?? true,
+              combat.frame.map({ sample.time > $0.time }) ?? true else { return nil }
+        if let prior = combat.frame, sample.time - prior.time >= CombatDetection.captureLimit {
+            expireCapture(at: now, lastFrame: prior.time)
+        }
+        if let blocker = sample.blocker {
+            suspendMovement(blocker, at: now)
+            return nil
+        }
+        combat.observe(sample)
+        let proof = combat.evidence(at: now)
+        diagnostics?.combatHealth(sample.health, confirmed: proof != nil, protecting: threshold != nil)
+        if !combat.hasFullHUD { gameplayUncertain() }
+        if proof?.source != reportedCombatSource {
+            reportedCombatSource = proof?.source
+            diagnostics?.event(.recognition, "combat_evidence", [
+                "source": .text(proof?.source.rawValue ?? "unverified"),
+                "frameAgeMs": .number(elapsedMilliseconds(now - sample.time)),
+                "elapsedClock": .flag(sample.elapsed != nil),
+                "score": .flag(sample.score),
+                "bossCountdown": .flag(sample.countdown),
+                "health": .flag(sample.health != nil)
+            ])
+        }
+        let isLow = threshold.map { limit in sample.health.map { $0 <= limit } ?? false } ?? false
+        healthArmed = proof != nil && threshold != nil
+        healthPermitsMovement = proof != nil && !isLow &&
+            (sample.health != nil || (threshold == nil && combat.hasFullHUD))
+        if let health = sample.health, isLow, healthArmed {
+            halt("low_health")
+            try game.tap(53)
+            diagnostics?.event(.events, "low_health", ["healthPercent": .integer(health)])
+            return "Health \(health)% · sent Esc and stopped the bot."
+        }
+        if combat.retryHealth(protecting: healthArmed, at: now) {
+            halt("health_unreadable")
+            try game.tap(53)
+            diagnostics?.event(.events, "health_read_timeout", ["retryMs": .integer(1000)])
+            return "Health unreadable for one second · sent Esc and stopped the bot."
+        }
+        if !healthPermitsMovement {
+            releaseCombatMovement(proof == nil ? "combat_unconfirmed" : "health_unreadable", at: now)
+        }
+        if schedule { scheduleCombatDeadline(at: now) }
+        return nil
+    }
+
+    private func scheduleCombatDeadline(at now: ContinuousClock.Instant) {
+        combatDeadline?.cancel()
+        guard let time = combat.frame?.time else { return }
+        let deadline = combat.evidence(at: now)?.expires ?? time + CombatDetection.captureLimit
+        combatDeadline = Task { [weak self, clock] in
+            do {
+                try await clock.sleep(until: deadline)
+                try Task.checkCancellation()
+                self?.combatDeadline = nil
+                self?.checkCombatDeadline(at: clock.now)
+            } catch {}
+        }
+    }
+
+    func checkCombatDeadline(at now: ContinuousClock.Instant, schedule: Bool = true) {
+        guard let frame = combat.frame else { return }
+        if now - frame.time >= CombatDetection.captureLimit {
+            expireCapture(at: now, lastFrame: frame.time)
+            return
+        }
+        if combat.evidence(at: now) == nil {
+            combat.cancelHealthRetry()
+            healthArmed = false
+            healthPermitsMovement = false
+            releaseCombatMovement("combat_unconfirmed", at: now)
+        }
+        if schedule { scheduleCombatDeadline(at: now) }
+    }
+
+    private func expireCapture(at now: ContinuousClock.Instant, lastFrame: ContinuousClock.Instant) {
+        if game.steering != nil || dodging || healthArmed {
+            let age = elapsedMilliseconds(now - lastFrame)
+            diagnostics?.event(.recognition, "capture_expired", [
+                "captureGapMs": .number(age), "releaseDelayMs": .number(max(0, age - 250))
+            ])
+        }
+        suspendMovement("capture_stale", at: now)
+    }
+
+    func suspendMovement(_ reason: String, at now: ContinuousClock.Instant = .now) {
+        combatDeadline?.cancel()
+        combatDeadline = nil
+        combatValidAfter = now
+        inputRevision += 1
+        combat.resetScreen()
+        healthArmed = false
+        healthPermitsMovement = false
+        reportedCombatSource = nil
+        releaseMovement(reason, at: now)
+    }
+
+    private func releaseCombatMovement(_ reason: String, at now: ContinuousClock.Instant) {
+        guard game.steering != nil || dodging else { return }
+        inputRevision += 1
+        releaseMovement(reason, at: now)
+    }
+
+    private func releaseMovement(_ reason: String, at now: ContinuousClock.Instant) {
+        endHUDContinuation(at: now, reason: reason)
+        if (game.steering != nil || dodging) && movementSuspendedAt == nil {
+            movementSuspendedAt = now
             diagnostics?.event(.movement, "movement_suspended", ["reason": .text(reason)])
         }
         lastGameplay = nil
@@ -514,6 +665,7 @@ final class HybridRun {
         cancelTreasure()
         stopped = true
         endReason = reason
+        combat.logCombat(false, at: clock.now)
         suspendMovement(reason)
         closeMovementInterruption(reason)
     }
@@ -526,6 +678,7 @@ final class HybridRun {
             case .build(let build):
                 diagnostics?.event(.events, "game_build", ["gameBuild": .text(build)])
             case .malformed:
+                combat.logCombat(false, at: clock.now)
                 cancelTreasure()
                 diagnostics?.event(.errors, "malformed_game_event")
                 if reward.pending != nil {
@@ -540,6 +693,7 @@ final class HybridRun {
                 revision += 1
                 paused = false
                 reward.pending = nil
+                combat.logCombat(false, at: clock.now)
                 suspendMovement("log_disconnected")
                 diagnostics?.event(.errors, "log_disconnected")
             case .event(let event, let time):
@@ -561,6 +715,10 @@ final class HybridRun {
             revision += 1
             diagnostics?.event(.events, "roster")
             halt("returned_to_roster")
+        case "defeat", "victory":
+            revision += 1
+            diagnostics?.event(.events, "game_ended", ["result": .text(event.type)])
+            halt(event.type)
         case "roster", "ready", "start":
             cancelTreasure()
             dismissedTreasure = nil
@@ -574,6 +732,7 @@ final class HybridRun {
             resumeCount += 1
             reward.reset()
             suspendMovement(event.type)
+            combat.logCombat(connected && event.type == "start", at: time)
             var details: [String: LogValue] = [:]
             if let heroClass = event.heroClass { details["class"] = .text(heroClass) }
             if let map = event.bg { details["map"] = .text(map) }
@@ -593,6 +752,7 @@ final class HybridRun {
             }
             revision += 1
             suspendMovement("reward")
+            combat.logCombat(false, at: time)
             var details: [String: LogValue] = ["offerId": .integer(event.offer ?? 0)]
             if let level = event.level { details["level"] = .integer(level) }
             if let gold = event.gold { details["gold"] = .integer(gold) }
@@ -608,6 +768,7 @@ final class HybridRun {
             if let hand = pendingTreasure { dismissedTreasure = hand.cards.map(nameKey) }
             confirmResponse("game_log_resume")
             suspendMovement("reward_resume")
+            combat.logCombat(connected, at: time)
         case "paused", "unpaused":
             revision += 1
             paused = event.type == "paused"
@@ -618,8 +779,10 @@ final class HybridRun {
                 watchTreasure()
             }
             suspendMovement(event.type)
+            combat.logCombat(connected && !paused, at: time)
             diagnostics?.event(.events, event.type)
         case "hz":
+            if connected, combatAllowed, let t = event.t { combat.receiveGameTime(t, at: time) }
             guard !paused, reward.pending == nil, !reward.manual, hazards.add(event, at: time) else { return }
             var details: [String: LogValue] = [:]
             if let id = event.id { details["hazardId"] = .integer(id) }
@@ -646,6 +809,7 @@ final class HybridRun {
             if hazards.active.count > 1 { diagnostics?.event(.hazards, "hazard_overlap", details) }
         case "hzt":
             guard let t = event.t else { return }
+            if connected, combatAllowed { combat.receiveGameTime(t, at: time) }
             hazards.tick(t, positions: event.positions ?? [], at: time)
             if !hazards.active.isEmpty, lastHazardSample.map({ time - $0 >= .milliseconds(500) }) ?? true {
                 lastHazardSample = time
@@ -713,6 +877,7 @@ final class HybridRun {
     private func startDodge(resumingGameplay: Bool = false) {
         let now = clock.now
         hazards.expire(at: now)
+        if monitorsCombat && (!healthPermitsMovement || !combat.hasFullHUD || combat.evidence(at: now) == nil) { return }
         guard !stopped, connected, avoid, movement != .standing, !paused, !hazards.maneuverUsed,
               reward.pending == nil, !reward.manual, let lastGameplay, now - lastGameplay <= .milliseconds(1500),
               game.steering != nil || resumingGameplay,
@@ -770,6 +935,7 @@ final class HybridRun {
         dodgeID = nil
         game.releaseMovement()
         if restore, movement != .adaptive, !stopped, !paused, reward.pending == nil, !reward.manual,
+           !monitorsCombat || healthPermitsMovement && combat.hasFullHUD && combat.evidence(at: clock.now) != nil,
            let lastGameplay, clock.now - lastGameplay <= .milliseconds(1500) {
             // Restore before cancelling the current task so its cancellation does not forbid input.
             do {

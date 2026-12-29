@@ -126,6 +126,93 @@ final class CompanionChecksTests: XCTestCase {
         try Assertions.checkPlayerHealth()
     }
 
+    func testDimScreenCannotBeConfirmedByLiveLog() throws {
+        let image = try XCTUnwrap(CGContext(data: nil, width: 1680, height: 1050, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+        let start = ContinuousClock.now
+        let time = start + .milliseconds(125)
+        var combat = CombatDetection()
+        combat.receiveGameTime(40, at: start)
+        combat.receiveGameTime(40.125, at: time)
+        let frame = Recognition.combatFrame(GameFrame(image), at: time)
+        XCTAssertEqual(frame.blocker, "hud_dimmed")
+        combat.observe(frame)
+        XCTAssertNil(combat.evidence(at: time))
+    }
+
+    func testLogProgressTakesPriorityAndFallsBackToOCRWhenItExpires() {
+        let start = ContinuousClock.now
+        var combat = CombatDetection()
+        combat.logCombat(true, at: start)
+        let fresh = start + .milliseconds(125)
+        combat.observe(CombatFrame(time: fresh, blocker: nil, health: 80, elapsed: 40, score: true))
+        XCTAssertEqual(combat.evidence(at: fresh)?.source, .gameLog)
+        XCTAssertEqual(combat.evidence(at: start + .milliseconds(250))?.source, .hud)
+        XCTAssertNil(combat.evidence(at: fresh + .milliseconds(250)))
+    }
+
+    func testArenaMotionCorroboratesOnlyALiveCombatPhase() {
+        let still = CombatScene(pixels: (0..<512).map { UInt8($0 % 128) })
+        let brighter = CombatScene(pixels: still.pixels.map { $0 + 12 })
+        let moved = CombatScene(pixels: still.pixels.map { 127 - $0 })
+        let start = ContinuousClock.now
+        let first = start + .milliseconds(125)
+        let second = start + .milliseconds(250)
+        let third = start + .milliseconds(375)
+        var combat = CombatDetection()
+        combat.logCombat(true, at: start)
+        combat.observe(CombatFrame(time: first, blocker: nil, health: 100, scene: still))
+        combat.observe(CombatFrame(time: second, blocker: nil, health: 100, scene: brighter))
+        XCTAssertNil(combat.evidence(at: second))
+        combat.observe(CombatFrame(time: third, blocker: nil, health: 100, scene: moved))
+        XCTAssertEqual(combat.evidence(at: third)?.source, .gameLog)
+        combat.logCombat(false, at: third)
+        XCTAssertNil(combat.evidence(at: third))
+    }
+
+    func testPartialHUDNeedsAdvancingClockOrScoreWithMapMotion() {
+        let side = MapImage.side
+        func map(_ shift: Int) -> MapImage {
+            MapImage(pixels: (0..<(side * side)).map { index in
+                let i = index + shift
+                return UInt8(truncatingIfNeeded: (i &* 97) ^ ((i &* i) >> 5))
+            })
+        }
+        let start = ContinuousClock.now
+        let next = start + .milliseconds(125)
+        var combat = CombatDetection()
+        combat.observe(CombatFrame(time: start, blocker: nil, health: 80, score: true, map: map(0)))
+        XCTAssertNil(combat.evidence(at: start))
+        combat.observe(CombatFrame(time: next, blocker: nil, health: 80, score: true, map: map(0)))
+        XCTAssertNil(combat.evidence(at: next))
+        let third = next + .milliseconds(125)
+        combat.observe(CombatFrame(time: third, blocker: nil, health: 80, map: map(2)))
+        XCTAssertEqual(combat.evidence(at: third)?.source, .minimap)
+        let scoreExpired = next + .milliseconds(500)
+        combat.observe(CombatFrame(time: scoreExpired, blocker: nil, health: 80, map: map(4)))
+        XCTAssertNil(combat.evidence(at: scoreExpired))
+
+        combat = CombatDetection()
+        combat.logCombat(true, at: start)
+        combat.observe(CombatFrame(time: next, blocker: nil, health: 80, map: map(0)))
+        combat.observe(CombatFrame(time: third, blocker: nil, health: 80, map: map(2)))
+        XCTAssertEqual(combat.evidence(at: third)?.source, .gameLog)
+        let fourth = third + .milliseconds(125)
+        combat.observe(CombatFrame(time: fourth, blocker: "game_paused", health: 80, map: map(4)))
+        XCTAssertNil(combat.evidence(at: fourth))
+
+        combat = CombatDetection()
+        combat.observe(CombatFrame(time: start, blocker: nil, health: 80, elapsed: 40))
+        XCTAssertNil(combat.evidence(at: start))
+        combat.observe(CombatFrame(time: next, blocker: nil, health: 80))
+        combat.observe(CombatFrame(time: third, blocker: nil, health: 80, elapsed: 41))
+        XCTAssertEqual(combat.evidence(at: third)?.source, .clock)
+        let expiry = third + .milliseconds(1500)
+        combat.observe(CombatFrame(time: expiry, blocker: nil, health: 80, elapsed: 41))
+        XCTAssertNil(combat.evidence(at: expiry))
+    }
+
     func testVisibleHealthWithBrightEffectsBehindEmptyBar() throws {
         let context = try XCTUnwrap(CGContext(data: nil, width: 100, height: 5, bitsPerComponent: 8,
                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

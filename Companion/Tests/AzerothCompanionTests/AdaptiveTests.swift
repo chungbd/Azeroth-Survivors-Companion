@@ -96,6 +96,17 @@ final class AdaptiveTests: XCTestCase {
         XCTAssertEqual(fight.direction, .right)
         XCTAssertEqual(fight.interval, .milliseconds(350))
         XCTAssertNil(fight.turnFor)
+        var combat = CombatDetection()
+        combat.receiveGameTime(90, at: now)
+        for index in 1...33 {
+            now += .milliseconds(125)
+            combat.receiveGameTime(90 + Double(index) / 8, at: now)
+            combat.observe(CombatFrame(time: now, blocker: nil, health: 80, score: true))
+            XCTAssertEqual(combat.evidence(at: now)?.source, .gameLog)
+        }
+        // Partial confirmation keeps the current steering without passing an invented
+        // boss countdown to Adaptive. Normal steering resumes after the hoard below.
+        XCTAssertEqual(state.hunt, .fighting)
         XCTAssertEqual(step(clear, hp: 40).reason, "Escape")
         state.interrupt()
         XCTAssertEqual(step(clear).reason, "Circle at sub-boss")

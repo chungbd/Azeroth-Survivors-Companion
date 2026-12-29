@@ -98,6 +98,10 @@ struct GameFrame {
         if let executable = Self.tesseract {
             return try Self.readWithTesseract(crop, rect: rect, executable: executable, singleLine: singleLine)
         }
+        return try visionLines(in: crop, rect: rect, fast: fast)
+    }
+
+    static func visionLines(in crop: CGImage, rect: CGRect, fast: Bool) throws -> [TextLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = fast ? .fast : .accurate
         request.recognitionLanguages = ["en-US"]
@@ -300,19 +304,13 @@ enum Recognition {
 
     static func screenWithDiagnostics(_ frame: GameFrame, countdown: (Int) -> Void = { _ in }) throws -> (screen: GameScreen, retried: Bool) {
         let lines = try frame.lines(rewardHeading).map { nameKey($0.text) }
-        let key = lines.joined()
-        if key.contains("chooseaspell") || key.contains("levelup") {
-            let badge = try frame.lines(CGRect(x: 1525, y: 245, width: 310, height: 177))
-            let level = badge.map { nameKey($0.text) }.first { $0.wholeMatch(of: /level\d+/) != nil } ?? "Level Up"
-            return (.reward(.spell, level), false)
-        }
-        if key.contains("itshoard") || key.contains("lairyieldsjewelry") {
-            return (.reward(.item, "Guardian hoard"), false)
-        }
-        // Guardian notifications during gameplay also say "its lair yields treasure".
-        if key.contains("choosearing") || key.contains("chooseanamulet") || lines.contains("treasure") ||
-            key.contains("aringatrinketoranamulet") {
-            return (.reward(.item, key.contains("battleground") ? "Battleground cache" : "Treasure"), false)
+        if let reward = rewardScreen(lines) {
+            if case .reward(.spell, _) = reward {
+                let badge = try frame.lines(CGRect(x: 1525, y: 245, width: 310, height: 177))
+                let level = badge.map { nameKey($0.text) }.first { $0.wholeMatch(of: /level\d+/) != nil } ?? "Level Up"
+                return (.reward(.spell, level), false)
+            }
+            return (reward, false)
         }
         if let timer = frame.crop(hudRegions[0]), let score = frame.crop(hudRegions[1]),
            let screen = try coloredHUD(timer: timer, score: score, countdown: countdown) {
@@ -326,9 +324,74 @@ enum Recognition {
         return (result, false)
     }
 
+    private static func rewardScreen(_ lines: [String]) -> GameScreen? {
+        let key = lines.joined()
+        if key.contains("chooseaspell") || key.contains("levelup") { return .reward(.spell, "Level Up") }
+        if key.contains("itshoard") || key.contains("lairyieldsjewelry") { return .reward(.item, "Guardian hoard") }
+        // Guardian notifications during gameplay also say "its lair yields treasure".
+        if key.contains("choosearing") || key.contains("chooseanamulet") || lines.contains("treasure") ||
+            key.contains("aringatrinketoranamulet") {
+            return .reward(.item, key.contains("battleground") ? "Battleground cache" : "Treasure")
+        }
+        return nil
+    }
+
+    static func combatFrame(_ frame: GameFrame, at time: ContinuousClock.Instant, retryHUD: Bool = true) -> CombatFrame {
+        let health = playerHealthPercent(frame)
+        guard let header = frame.crop(rewardHeading), let timer = frame.crop(hudRegions[0]),
+              let score = frame.crop(hudRegions[1]) else { return CombatFrame(time: time) }
+        do {
+            let clock = try hudText(timer, in: hudRegions[0], fast: true)
+            let counters = try hudText(score, in: hudRegions[1], fast: true)
+            if clock.dim && counters.dim { return CombatFrame(time: time, blocker: "hud_dimmed") }
+            let headings = try GameFrame.visionLines(in: header, rect: rewardHeading, fast: true).map { nameKey($0.text) }
+            let title = headings.joined()
+            let center = nameKey(clock.lines.map(\.text).joined())
+            let labels = counters.lines.sorted { $0.center.x < $1.center.x }.map(\.text).joined(separator: " ")
+            let blocker: String?
+            if rewardScreen(headings) != nil { blocker = "reward_visible" }
+            else if title.contains("gamepaused") || headings.contains("paused") { blocker = "game_paused" }
+            else if headings.contains("defeat") || headings.contains("victory") { blocker = "end_screen" }
+            else if center.contains("collection") && center.contains("droptables") ||
+                nameKey(labels).contains("checkforupdates") { blocker = "game_menu" }
+            else { blocker = nil }
+            guard blocker == nil else { return CombatFrame(time: time, blocker: blocker) }
+            var elapsed = clock.lines.filter { $0.center.y < 215 }.map(\.text)
+            var bossLines = clock.lines.filter { $0.center.y >= 210 }.map(\.text)
+            // The mask can drop thin timer strokes over bright terrain. Read the
+            // narrow original crop before treating the timer as missing.
+            if retryHUD, elapsedSeconds(elapsed) == nil && !bossLines.contains(where: { bossSeconds($0) != nil }),
+               let original = frame.crop(CGRect(x: 1510, y: 137, width: 342, height: 78)) {
+                elapsed += try GameFrame.visionLines(in: original, rect: hudRegions[0], fast: true).map(\.text)
+            }
+            if retryHUD, !bossLines.contains(where: { hasBossCountdown($0, elapsed: elapsed) }),
+               health != nil || !bossLines.isEmpty || elapsedSeconds(elapsed) != nil {
+                let region = CGRect(x: 1460, y: 210, width: 440, height: 76)
+                if let original = frame.crop(region) {
+                    bossLines += try GameFrame.visionLines(in: original, rect: region, fast: true).map(\.text)
+                }
+            }
+            let countdown = bossLines.contains { hasBossCountdown($0, elapsed: elapsed) }
+            var scoreVisible = hasGameplayScore(labels)
+            if retryHUD, !countdown, !scoreVisible {
+                let region = CGRect(x: 2628, y: 141, width: 362, height: 76)
+                if let original = frame.crop(region) {
+                    let alternate = try GameFrame.visionLines(in: original, rect: region, fast: true)
+                    scoreVisible = hasGameplayScore(alternate.map(\.text).joined(separator: " "))
+                }
+            }
+            let seconds = elapsedSeconds(elapsed)
+            return CombatFrame(time: time, blocker: blocker, health: health, elapsed: seconds,
+                               score: scoreVisible, countdown: countdown,
+                               map: MapImage(frame.crop(minimap)), scene: CombatScene.read(frame))
+        } catch {
+            return CombatFrame(time: time)
+        }
+    }
+
     // Isolate the game's gold digits and beige labels from terrain, shadows and spell effects.
     // Fall back to the ordinary OCR passes when the palette or layout is different.
-    private static func hudText(_ image: CGImage, in rect: CGRect) throws -> (lines: [TextLine], dim: Bool) {
+    private static func hudText(_ image: CGImage, in rect: CGRect, fast: Bool = false) throws -> (lines: [TextLine], dim: Bool) {
         let width = image.width, height = image.height
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -363,7 +426,13 @@ enum Recognition {
         }
         guard ink > count / 500, let mask = context.makeImage() else {
             // A bright countdown in another palette still needs ordinary OCR.
-            return ([], peak < 120 && brightCountdownPixels < count / 1000)
+            let dim = peak < 120 && brightCountdownPixels < count / 1000
+            if fast && !dim { return (try GameFrame.visionLines(in: image, rect: rect, fast: true), false) }
+            return ([], dim)
+        }
+        if fast {
+            let lines = try GameFrame.visionLines(in: mask, rect: rect, fast: true)
+            return (lines, peak < 120 && brightCountdownPixels < count / 1000)
         }
         return (try GameFrame.lines(in: mask, rect: rect), peak < 120)
     }
@@ -440,11 +509,17 @@ enum Recognition {
     }
 
     static func hasElapsedTime(_ lines: [String], bossLabelVisible: Bool = false) -> Bool {
-        let clock = /\b\d{1,2}:[0-5]\d\b/
-        if lines.contains(where: { $0.firstMatch(of: clock) != nil }) { return true }
-        let joined = lines.joined().filter { !$0.isWhitespace && $0 != "|" }
-        if joined.firstMatch(of: clock) != nil { return true }
+        if elapsedSeconds(lines) != nil { return true }
         return bossLabelVisible && lines.contains { $0.firstMatch(of: /\b\d{1,2}:[0-5]\b/) != nil }
+    }
+
+    private static func elapsedSeconds(_ lines: [String]) -> Int? {
+        let joined = lines.joined().filter { !$0.isWhitespace && $0 != "|" }
+        for line in lines + [joined] {
+            if let match = line.firstMatch(of: /\b(\d{1,2}):([0-5]\d)\b/),
+               let minutes = Int(match.1), let seconds = Int(match.2) { return minutes * 60 + seconds }
+        }
+        return nil
     }
 
     static func hasGameplayScore(_ text: String) -> Bool {

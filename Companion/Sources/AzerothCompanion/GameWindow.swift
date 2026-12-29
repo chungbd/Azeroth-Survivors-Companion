@@ -3,15 +3,29 @@ import ApplicationServices
 import ScreenCaptureKit
 import VideoToolbox
 
+struct CapturedGameImage {
+    let image: CGImage
+    let time: ContinuousClock.Instant
+    var previousCapture: ContinuousClock.Instant?
+}
+
 // Keep one window-only stream open during a run. Never carry a buffered frame
 // across a reward input or a reconnection.
 private final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate {
     private let lock = NSLock()
     private var latest: CMSampleBuffer?
     private var failure: Error?
+    private let observations: AsyncStream<CapturedGameImage>.Continuation?
+    // Screen samples are delivered on a serial queue.
+    private var previousCapture: ContinuousClock.Instant?
+
+    init(observations: AsyncStream<CapturedGameImage>.Continuation?) {
+        self.observations = observations
+    }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.withLock { failure = error; latest = nil }
+        observations?.finish()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -21,9 +35,25 @@ private final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate {
               let status = metadata.first?[.status] as? Int,
               status == SCFrameStatus.complete.rawValue, sample.imageBuffer != nil else { return }
         lock.withLock { latest = sample }
+        guard let observations, var frame = capturedImage(sample) else { return }
+        frame.previousCapture = previousCapture
+        previousCapture = frame.time
+        observations.yield(frame)
     }
 
-    func nextImage() async throws -> CGImage? {
+    private func capturedImage(_ sample: CMSampleBuffer) -> CapturedGameImage? {
+        let age = CMClockGetTime(CMClockGetHostTimeClock()) - sample.presentationTimeStamp
+        guard age.isNumeric, age.seconds.isFinite, age.seconds >= 0, age.seconds < 60,
+              let buffer = sample.imageBuffer else { return nil }
+        let time = ContinuousClock.now - .seconds(age.seconds)
+        var image: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr, let image else {
+            return nil
+        }
+        return CapturedGameImage(image: image, time: time)
+    }
+
+    func nextImage() async throws -> CapturedGameImage? {
         let requested = CMClockGetTime(CMClockGetHostTimeClock())
         let deadline = ContinuousClock.now + .milliseconds(600)
         repeat {
@@ -34,13 +64,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.latest = nil
                 return latest
             }
-            if let buffer = sample?.imageBuffer {
-                var image: CGImage?
-                if VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr {
-                    return image
-                }
-                return nil
-            }
+            if let sample { return capturedImage(sample) }
             try await Task.sleep(for: .milliseconds(15))
         } while ContinuousClock.now < deadline
         return nil
@@ -75,6 +99,7 @@ final class GameWindow: RunMovementInput {
     private let filter: SCContentFilter
     private let config: SCStreamConfiguration
     private var capture: (stream: SCStream, frames: WindowFrames)?
+    private var observations: AsyncStream<CapturedGameImage>.Continuation?
     private var heldMovement: Set<CGKeyCode> = []
     private var turnPlan: (direction: CircleDirection, interval: Duration, turnFor: Duration?)?
     private var movementTask: Task<Void, Never>?
@@ -120,25 +145,36 @@ final class GameWindow: RunMovementInput {
     }
 
     func stopCapture() {
+        observations?.finish()
+        observations = nil
         capture?.stream.stopCapture(completionHandler: nil)
         capture = nil
     }
 
-    func runFrame() async throws -> GameFrame {
+    func observeCapture() -> AsyncStream<CapturedGameImage> {
+        let (stream, continuation) = AsyncStream.makeStream(of: CapturedGameImage.self, bufferingPolicy: .bufferingNewest(1))
+        observations = continuation
+        return stream
+    }
+
+    func runFrame() async throws -> GameFrame { try await timedRunFrame().frame }
+
+    func timedRunFrame() async throws -> (frame: GameFrame, time: ContinuousClock.Instant) {
         if capture == nil {
-            let frames = WindowFrames()
+            let frames = WindowFrames(observations: observations)
             config.minimumFrameInterval = CMTime(value: 1, timescale: 8)
             let stream = SCStream(filter: filter, configuration: config, delegate: frames)
             try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: .init(label: "companion.frames"))
             capture = (stream, frames)
             try await stream.startCapture()
         }
-        if let image = try await capture?.frames.nextImage() {
-            return makeFrame(image)
+        if let sample = try await capture?.frames.nextImage() {
+            return (makeFrame(sample.image), sample.time)
         }
         // Static dialogs can generate only idle notifications. Take a fresh
         // snapshot rather than reusing the last frame from before the dialog.
-        return try await shot()
+        let start = ContinuousClock.now
+        return (try await shot(), start)
     }
 
     func shot() async throws -> GameFrame {
