@@ -117,7 +117,7 @@ Turn on **Wait for unlisted amulets** in **Treasure** to choose manually when an
 
 When a Legendary amulet would replace a worn amulet, the bot pauses for you to choose in the game. It resumes when gameplay returns. To let the bot apply your treasure rules to these offers, enable **Let the bot replace worn amulets with Legendary amulets** in **Treasure** before starting the bot.
 
-Companion skips amulet replacements below the worn rank, even when the new item ranks higher on your priority list. A new amulet without a rank badge starts at rank 1. If the game omits the worn rank, Companion skips that swap. It considers other eligible favorites and waits for you if every matching card is protected.
+Even with automatic replacement enabled, Companion pauses for you when a listed Legendary amulet would lower your rank or replace an equally or more highly prioritized item. It also pauses if it cannot verify the swap. You can choose any card in the game. For other amulets, Companion skips lower or unverified replacement ranks and considers the remaining favorites. A new amulet without a rank badge starts at rank 1.
 
 In **Treasure**, **Confirm amulet swaps automatically** is on by default. Companion presses Enter once after verifying both buttons and both amulets for its own eligible pick. Turn it off to confirm or cancel the swap yourself. Both modes keep the same rank and Legendary review rules.
 
@@ -134,7 +134,8 @@ Before enabling numbered rerolls, manually verify that a numbered **Reroll** use
 Open **Item history** in **Item Codex** or **Treasure**. When a bot run ends, Companion saves the class’s Treasure choices in order, including repeat picks and upgrades. The run list includes stopped runs that had Treasure choices. It records picks during the run, so an item that was later replaced still appears.
 
 - **Use this run** uses the selected run’s items in order of first pick.
-- **Use recommendations** ranks items by the number of runs in which the selected class chose them. Each item counts once per run. Upgrades still contribute to the highest rank and best rarity. Ties go to the highest rank, then best rarity, then most recent pick. Known values take priority over missing ones.
+- Under **Recommended**, choose what to **Prioritize** and click **Use recommendations**. Companion remembers the choice for each class. While recommendations are active, you can also change it in **Treasure** or **Item Codex**.
+- The default order is **Runs chosen**, **Highest rank**, **Best rarity**, then **Most recent pick**. Your selection goes first. The remaining criteria break ties in their original order. Each item counts once per run. Upgrades contribute to peak rank, best rarity and recency. Known ranks and rarities beat missing values when compared.
 - Hover over an item for its scanned Codex details. Use **Remove** to hide a recommendation for this class, including on future runs. **Restore** brings it back. These changes leave saved runs, other classes and Item Sets intact.
 - **Return to Item Set** restores the class’s saved set. You can switch while the bot runs. New priorities apply at the next decision. Rarity, empty-slot preferences and replacement checks still apply.
 

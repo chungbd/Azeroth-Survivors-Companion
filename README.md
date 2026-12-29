@@ -15,7 +15,7 @@ Use **Launch Game** in Companion for **Hybrid active** mode. Companion reads rew
 - **Continuous movement** uses the live game log first in Hybrid mode, with screen recognition as the fallback. Forward, Circle and Adaptive use fresh captures for health and screen checks. Movement releases after 250 ms without a fresh capture.
 - **Health protection** checks the portrait bar independently of full screen recognition. If the bar becomes unreadable during confirmed combat, movement stops. Companion retries for one second before sending Esc. Adaptive always uses health protection.
 - **Obstacle recovery** gives small minimap shifts an extra check before turning. A stationary map keeps the previous response time.
-- **Reward preferences** include per-class skill and item sets, a primary spell, treasure priorities and item history.
+- **Treasure recommendations** can prioritize runs chosen, highest rank, best rarity or most recent pick for each class. Open [Item history](Companion/README.md#item-history) to choose the order.
 
 In the Build 21 live retest, a Paladin in Hybrid mode kept circling through a 2.57-second HUD recognition gap and paused at the configured 30% health threshold. The capture safeguard also caused nine brief stops, with a longest stop of 0.32 seconds. [Live retest details](Companion/README.md#build-21-live-retest).
 

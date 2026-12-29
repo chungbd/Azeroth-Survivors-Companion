@@ -35,6 +35,53 @@ final class ItemHistoryTests: XCTestCase {
         XCTAssertTrue(history.recommendations(for: .druid).isEmpty)
     }
 
+    func testRecommendationPriorityChangesTheListAndTreasureChoice() throws {
+        let frequent = hand(1, name: "Band", rank: 2, rarity: .common, picked: true)
+        let latest = run([frequent,
+                          hand(2, name: "Gem", rank: 6, rarity: .rare, picked: true),
+                          hand(3, name: "Horn", rank: 2, rarity: .legendary, picked: true),
+                          hand(4, name: "Ring", rank: nil, rarity: nil, picked: true)], time: 100)
+        var history = ItemHistory(runs: [run([frequent]), latest], selection: ["Paladin": .recommendations])
+        let reward = Reward(kind: .item, offers: [
+            Offer(id: 1, name: "Band", rarity: .rare, rank: 1),
+            Offer(id: 2, name: "Gem", rarity: .rare, rank: 1),
+            Offer(id: 3, name: "Horn", rarity: .rare, rank: 1)
+        ], reroll: .unavailable, heading: "Treasure")
+        let cases: [(ItemHistory.RecommendationPriority, [String], Int)] = [
+            (.runsChosen, ["Band", "Gem", "Horn", "Ring"], 1),
+            (.highestRank, ["Gem", "Band", "Horn", "Ring"], 2),
+            (.bestRarity, ["Horn", "Gem", "Band", "Ring"], 3),
+            (.mostRecent, ["Ring", "Horn", "Gem", "Band"], 3)
+        ]
+        for (criterion, expected, slot) in cases {
+            history.setRecommendationPriority(criterion, for: .paladin)
+            XCTAssertEqual(history.recommendations(for: .paladin).map(\.name), expected)
+            let priority = try XCTUnwrap(history.priority(for: .paladin))
+            XCTAssertEqual(priority, expected)
+            let decision = decide(reward, itemPriority: priority.map(nameKey), freeChargesVerified: false)
+            guard case .choose(let winner) = decision else { return XCTFail(decision.message) }
+            XCTAssertEqual(winner.id, slot)
+        }
+    }
+
+    func testRecommendationPriorityPersistsPerClassWithoutSwitchingSources() throws {
+        let legacy = Data(#"{"runs":[],"selection":{}}"#.utf8)
+        var history = try JSONDecoder().decode(ItemHistory.self, from: legacy)
+        XCTAssertEqual(history.recommendationPriority(for: .paladin), .runsChosen)
+        let past = run([hand(1, name: "Band", rank: 1, rarity: .common, picked: true),
+                        hand(2, name: "Gem", rank: 4, rarity: .epic, picked: true)])
+        history.runs = [past]
+        history.selection["Paladin"] = .run(past.id)
+        history.setRecommendationPriority(.highestRank, for: .paladin)
+        history.setRecommendationPriority(.mostRecent, for: .mage)
+        let saved = try JSONDecoder().decode(ItemHistory.self, from: JSONEncoder().encode(history))
+        XCTAssertEqual(saved.recommendationPriority(for: .paladin), .highestRank)
+        XCTAssertEqual(saved.recommendationPriority(for: .mage), .mostRecent)
+        XCTAssertEqual(saved.recommendationPriority(for: .druid), .runsChosen)
+        XCTAssertEqual(saved.priority(for: .paladin), ["Band", "Gem"])
+        XCTAssertNil(saved.priority(for: .mage))
+    }
+
     func testReviewChangesOnlyTheSelectedOfferAndPersistsDismissal() throws {
         let a = hand(47, name: "Ring", rank: 4, rarity: .uncommon)
         let b = hand(48, name: "Ring", rank: 5, rarity: .common)

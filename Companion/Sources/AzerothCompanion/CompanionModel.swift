@@ -65,18 +65,22 @@ final class CompanionModel: ObservableObject {
         itemHistory.priority(for: library.hero) ?? library.favoriteItems(for: library.hero).compactMap(\.itemName)
     }
 
+    var recommendationPriority: ItemHistory.RecommendationPriority {
+        get { itemHistory.recommendationPriority(for: library.hero) }
+        set {
+            itemHistory.setRecommendationPriority(newValue, for: library.hero)
+            applyHistoryChange()
+        }
+    }
+
     func selectHistory(_ selection: ItemHistory.Selection?) {
         itemHistory.selection[library.hero.rawValue] = selection
-        saveHistory()
-        refreshPreview()
-        logSettingsChange()
+        applyHistoryChange()
     }
 
     func setRecommendationRemoved(_ removed: Bool, name: String) {
         itemHistory.setRemoved(removed, name: name, for: library.hero)
-        saveHistory()
-        refreshPreview()
-        logSettingsChange()
+        applyHistoryChange()
     }
 
     func reviewPick(runID: UUID, pickID: UUID, slot: Int?) {
@@ -86,6 +90,10 @@ final class CompanionModel: ObservableObject {
         if itemHistory.priority(for: library.hero)?.isEmpty == true {
             itemHistory.selection[library.hero.rawValue] = nil
         }
+        applyHistoryChange()
+    }
+
+    private func applyHistoryChange() {
         saveHistory()
         refreshPreview()
         logSettingsChange()
@@ -735,6 +743,7 @@ final class CompanionModel: ObservableObject {
             "favoriteSpells": .strings(library.spells.filter { selectedSpells.contains($0.id) }.compactMap(\.name).sorted()),
             "favoriteItems": .strings(library.favoriteItems(for: hero).compactMap(\.itemName)),
             "treasurePriority": .strings(treasurePriority),
+            "recommendationPriority": .text(recommendationPriority.rawValue),
             "usingItemHistory": .flag(itemHistory.selection[hero.rawValue] != nil),
             "circleDirection": .text(circleDirection.rawValue), "circleTurnMs": .integer(circleTurnMilliseconds),
             "obstacleRecovery": .text(obstacleRecovery.rawValue), "avoidDangerousAttacks": .flag(avoidDangerousAttacks),

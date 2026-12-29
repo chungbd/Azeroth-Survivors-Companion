@@ -227,7 +227,7 @@ extension AdaptiveTests {
         XCTAssertEqual(pick([
             Offer(id: 1, name: "Talisman of Ephemeral Power", rarity: .common, rank: 13),
             Offer(id: 2, name: "Insignia of the Horde", rarity: .common, rank: 3),
-            Offer(id: 3, name: "Amulet of the Inferno: Consecration", rarity: .legendary, rank: 1,
+            Offer(id: 3, name: "Amulet of the Inferno: Consecration", rarity: .epic, rank: 1,
                   isAmulet: true, replaces: "Pristine Enchanted South Seas Kelp", replacesRank: 2)]), 1)
     }
 

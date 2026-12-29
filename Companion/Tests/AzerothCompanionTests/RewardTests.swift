@@ -246,6 +246,38 @@ final class RewardTests: XCTestCase {
         guard case .wait = pick() else { return XCTFail("Do not reroll a protected hand") }
     }
 
+    func testBlockedLegendarySwapPausesBeforeFallbackPicks() {
+        let inferno = "Amulet of the Inferno: Consecration"
+        let kelp = "Pristine Enchanted South Seas Kelp"
+        let gear = ["Talisman of Ephemeral Power", "Band of Accuria", "Hand of Justice", "Quick Strike Ring"]
+        // Paladin offers 67 and 69 both offered the same downgrade in different slots.
+        let hands = [
+            [Offer(id: 1, name: inferno, rarity: .legendary, rank: 1, isAmulet: true, replaces: kelp, replacesRank: 2),
+             Offer(id: 2, name: gear[3], rarity: .common, rank: 4),
+             Offer(id: 3, name: gear[1], rarity: .uncommon, rank: 7)],
+            [Offer(id: 1, name: gear[0], rarity: .common, rank: 7),
+             Offer(id: 2, name: gear[2], rarity: .common, rank: 7),
+             Offer(id: 3, name: inferno, rarity: .legendary, rank: 1, isAmulet: true, replaces: kelp, replacesRank: 2)]
+        ]
+        for cards in hands {
+            var reward = Reward(kind: .item, offers: cards, reroll: .charges(2), heading: "Guardian hoard")
+            let index = cards.firstIndex(where: \.isAmulet)!
+            func pick(_ order: [String]) -> Decision {
+                decide(reward, itemPriority: (gear + order).map(nameKey), freeChargesVerified: true,
+                       autoReplaceLegendaryAmulets: true, unlistedAmuletMinimumRarity: .legendary)
+            }
+            guard case .wait = pick([kelp, inferno]), case .wait = pick([inferno, kelp]) else {
+                return XCTFail("A rank downgrade requires manual review even if the Legendary ranks first")
+            }
+            reward.offers[index].replacesRank = nil
+            guard case .wait = pick([inferno, kelp]) else { return XCTFail("Unknown worn rank") }
+            reward.offers[index].replacesRank = 1
+            guard case .wait = pick([kelp, inferno]) else { return XCTFail("Worn priority alone must pause") }
+            guard case .choose(let winner) = pick([inferno, kelp]) else { return XCTFail("Safe swap") }
+            XCTAssertEqual(winner.name, inferno)
+        }
+    }
+
     func testUnlistedAmuletPausesAtOrAboveSelectedRarity() {
         var reward = Reward(kind: .item, offers: [
             Offer(id: 1, name: "Legendary Charm", rarity: .legendary, rank: 1, isAmulet: true,

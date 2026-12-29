@@ -545,7 +545,12 @@ struct CompanionApp: App {
                         .disabled(model.configurationLocked)
                         .help("Applies when the primary spell is absent, unassigned or past rank 5.")
                 } else {
-                    Button("Item history…", systemImage: "clock.arrow.circlepath") { showingItemHistory = true }
+                    HStack(spacing: 16) {
+                        Button("Item history…", systemImage: "clock.arrow.circlepath") { showingItemHistory = true }
+                        if model.itemHistory.selection[model.library.hero.rawValue] == .recommendations {
+                            RecommendationPicker(model: model, label: "Rank recommendations by")
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Legendary amulet upgrades").font(.headline)
                         Picker("Minimum rarity for a competing favorite ring or trinket", selection: $model.preferOverAmuletUpgrade) {
@@ -572,13 +577,17 @@ struct CompanionApp: App {
                     }
                     .pickerStyle(.menu)
                     .disabled(model.configurationLocked || !model.waitForUnlistedAmulet)
-                    Toggle("Let the bot replace worn amulets with Legendary amulets", isOn: $model.autoReplaceLegendaryAmulets)
-                        .disabled(model.configurationLocked)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Toggle("Let the bot replace worn amulets with Legendary amulets", isOn: $model.autoReplaceLegendaryAmulets)
+                            .disabled(model.configurationLocked)
+                        Text("The bot waits for you if rank or priority blocks a listed Legendary swap.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                         .help("Use your treasure rules for Legendary amulet replacements. Leave this off to choose in the game.")
                     VStack(alignment: .leading, spacing: 5) {
                         Toggle("Confirm amulet swaps automatically", isOn: $model.autoConfirmAmuletSwaps)
                             .disabled(model.configurationLocked)
-                        Text("The bot skips lower-rank replacements. When enabled, it presses Enter after verifying its own pick. Turn this off to confirm or cancel yourself.")
+                        Text("When enabled, the bot presses Enter after verifying its own pick. Turn this off to confirm or cancel yourself.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -642,12 +651,37 @@ private extension Library {
     }
 }
 
+private struct RecommendationPicker: View {
+    @ObservedObject var model: CompanionModel
+    let label: String
+
+    var body: some View {
+        Picker(label, selection: $model.recommendationPriority) {
+            ForEach(ItemHistory.RecommendationPriority.allCases, id: \.self) { priority in
+                Text(priority.title).tag(priority)
+            }
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+        .disabled(model.configurationLocked)
+        .help("Use this class’s recorded picks to order recommendations. Each item counts once per run.")
+    }
+}
+
 private struct RecommendationList: View {
     @ObservedObject var model: CompanionModel
     let entries: [ItemHistory.Recommendation]
 
     var body: some View {
         let removed = model.itemHistory.removedItems(for: model.library.hero)
+        let ties = model.recommendationPriority.tieBreakers
+        VStack(alignment: .leading, spacing: 4) {
+            RecommendationPicker(model: model, label: "Prioritize")
+            if !ties.isEmpty {
+                Text("Break ties by \(ties.map { $0.title.lowercased() }.formatted(.list(type: .and))).")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
         List(Array(entries.enumerated()), id: \.element.name) { index, entry in
             HStack(spacing: 8) {
                 Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary)
@@ -706,8 +740,6 @@ private struct ItemHistoryView: View {
                 HStack(alignment: .top, spacing: 18) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Recommended").font(.headline)
-                        Text("Runs chosen, then highest rank, best rarity and most recent pick.")
-                            .font(.callout).foregroundStyle(.secondary)
                         RecommendationList(model: model, entries: recommended)
                         useButton("Use recommendations", .recommendations, empty: recommended.isEmpty)
                     }

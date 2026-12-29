@@ -191,6 +191,21 @@ func decide(
                   let existing = priority.firstIndex(of: worn) else { return false }
             return candidate < existing
         }
+        // A blocked Legendary swap needs a player decision before any fallback pick.
+        if let blocked = matches.first(where: { card in
+            card.isAmulet && card.rarity == .legendary &&
+                (card.replacementUnclear || !eligible.contains { $0.id == card.id })
+        }) {
+            let reason: String
+            if blocked.replacementUnclear {
+                reason = "Could not verify the amulet slot."
+            } else if !blocked.canReplaceAmulet {
+                reason = "The replacement rank is lower or unverified."
+            } else {
+                reason = "Your worn amulet has equal or higher priority."
+            }
+            return .wait("Legendary amulet (card \(blocked.id)) · \(reason) Choose in the game.")
+        }
         guard !eligible.isEmpty else {
             if matches.contains(where: { $0.isAmulet && $0.replaces != nil && !$0.canReplaceAmulet }) {
                 return .wait("No safe favorite. The replacement amulet has a lower or unverified rank. Choose in the game.")

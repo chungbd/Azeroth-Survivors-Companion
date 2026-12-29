@@ -109,10 +109,47 @@ struct ItemHistory: Codable {
         case run(UUID)
     }
 
+    enum RecommendationPriority: String, CaseIterable, Codable {
+        case runsChosen, highestRank, bestRarity, mostRecent
+
+        var title: String {
+            switch self {
+            case .runsChosen: "Runs chosen"
+            case .highestRank: "Highest rank"
+            case .bestRarity: "Best rarity"
+            case .mostRecent: "Most recent pick"
+            }
+        }
+
+        var tieBreakers: [Self] {
+            // Each item has a unique position in the reverse pick history.
+            self == .mostRecent ? [] : Self.allCases.filter { $0 != self }
+        }
+
+        func score(_ item: Recommendation) -> Int {
+            switch self {
+            case .runsChosen: item.count
+            case .highestRank: item.rank ?? 0
+            case .bestRarity: item.rarity?.rawValue ?? -1
+            case .mostRecent: -item.order
+            }
+        }
+    }
+
     var runs: [TreasureRun] = []
     var selection: [String: Selection] = [:]
+    private(set) var recommendationPriorities: [String: RecommendationPriority]?
     // Optional for histories saved before Build 10. Keep display names for the Restore menu.
     private(set) var removedRecommendations: [String: [String]]?
+
+    func recommendationPriority(for hero: HeroClass) -> RecommendationPriority {
+        recommendationPriorities?[hero.rawValue] ?? .runsChosen
+    }
+
+    mutating func setRecommendationPriority(_ priority: RecommendationPriority, for hero: HeroClass) {
+        if recommendationPriorities == nil { recommendationPriorities = [:] }
+        recommendationPriorities?[hero.rawValue] = priority
+    }
 
     func removedItems(for hero: HeroClass) -> [String] {
         removedRecommendations?[hero.rawValue] ?? []
@@ -159,11 +196,14 @@ struct ItemHistory: Codable {
                 totals[key] = entry
             }
         }
-        return totals.values.sorted {
-            if $0.count != $1.count { return $0.count > $1.count }
-            if $0.rank != $1.rank { return ($0.rank ?? 0) > ($1.rank ?? 0) }
-            if $0.rarity != $1.rarity { return ($0.rarity?.rawValue ?? -1) > ($1.rarity?.rawValue ?? -1) }
-            return $0.order < $1.order
+        let primary = recommendationPriority(for: hero)
+        let criteria = [primary] + primary.tieBreakers
+        return totals.values.sorted { left, right in
+            for criterion in criteria {
+                let a = criterion.score(left), b = criterion.score(right)
+                if a != b { return a > b }
+            }
+            return false
         }
     }
 
